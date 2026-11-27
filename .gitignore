@@ -1,0 +1,11 @@
+﻿模型配置.txt
+server/data/db/
+server/data/media/
+server/data/tmp/
+server/dist/
+web/dist/
+server/node_modules/
+web/node_modules/
+logs/
+.claude/
+*.log
