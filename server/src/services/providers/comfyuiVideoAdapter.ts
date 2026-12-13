@@ -45,6 +45,7 @@ export interface TemplateContext {
   fps: number;
   first_frame?: string;
   last_frame?: string;
+  reference_images?: string[];
 }
 
 /**
@@ -63,6 +64,7 @@ export function applyTemplate(template: WorkflowTemplate, ctx: TemplateContext):
       if (value === '{{fps}}') return ctx.fps;
       if (value === '{{first_frame}}') return ctx.first_frame ?? '';
       if (value === '{{last_frame}}') return ctx.last_frame ?? '';
+      if (value === '{{reference_images}}') return ctx.reference_images ?? [];
       return value;
     }
     if (Array.isArray(value)) return value.map(substitute);
@@ -193,6 +195,8 @@ export function createComfyUiVideoAdapter(config: ComfyUiAdapterConfig, model: M
       if (req.last_frame_media_id) {
         lastFramePath = await uploadMediaToComfyUi(base, config.apiKey, req.last_frame_media_id, 'last');
       }
+      const referenceImagePaths = await Promise.all((req.reference_image_media_ids ?? []).map((mediaId, index) =>
+        uploadMediaToComfyUi(base, config.apiKey, mediaId, `reference-${index + 1}`)));
 
       const workflow = applyTemplate(template, {
         prompt: req.prompt,
@@ -204,6 +208,7 @@ export function createComfyUiVideoAdapter(config: ComfyUiAdapterConfig, model: M
         fps,
         first_frame: firstFramePath,
         last_frame: lastFramePath,
+        reference_images: referenceImagePaths,
       });
 
       // 1) 提交

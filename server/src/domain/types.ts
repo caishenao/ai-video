@@ -51,6 +51,8 @@ export interface Character extends BaseEntity {
     identity_notes?: string;
   };
   active_version_id?: Id | null;
+  /** 表情专用「脸部基准主图」（可从多视角图手动截取脸部获得，确保表情生成只聚焦脸部） */
+  face_anchor_media_id?: Id | null;
   status: 'draft' | 'ready' | 'archived';
 }
 
@@ -128,6 +130,10 @@ export interface CharacterExpression extends BaseEntity {
   media_id: Id; // 表情图 media
   prompt?: string;
   note?: string;
+  /** 生成该表情时使用的脸部基准主图 */
+  face_anchor_media_id?: Id | null;
+  /** 生成该表情时使用的额外表情参考图（media ids） */
+  reference_media_ids?: Id[];
   source: 'upload' | 'ai_generated';
   model_id?: Id | null;
 }
@@ -137,15 +143,25 @@ export interface CharacterAction extends BaseEntity {
   character_id: Id;
   label: string; // 走路 / 转身 / 打斗 ...
   media_id: Id; // 动作视频 media
-  /** 动作姿态首帧（AI 生成动作视频时，由多视角参考图图生图产出） */
+  /** 动作姿态首帧（AI 生成动作视频时，由所选多视角参考图 + 表情图图生图产出） */
   frame_media_id?: Id | null;
-  /** 生成该动作所用的角色多视角参考图（media ids） */
+  /** 可选尾帧 */
+  last_frame_media_id?: Id | null;
+  /** 生成该动作所选用的角色视角 IDs */
+  view_ids?: Id[];
+  /** 生成该动作所选用的角色表情 IDs */
+  expression_ids?: Id[];
+  /** 生成该动作所选用的表情标签快照 */
+  expression_labels?: string[];
+  /** 生成该动作所用的全部参考图（视角图 + 表情图 media ids） */
   reference_media_ids?: Id[];
   prompt?: string;
   note?: string;
   duration?: number;
+  aspect_ratio?: string;
   source: 'upload' | 'ai_generated';
   model_id?: Id | null;
+  image_model_id?: Id | null;
 }
 
 export interface VoiceProfile extends BaseEntity {
@@ -183,6 +199,8 @@ export type SceneObjectType =
   | 'floor' | 'wall' | 'door' | 'window' | 'stair'
   | 'furniture' | 'prop' | 'light' | 'camera' | 'building';
 
+export type SceneGeometry = 'box' | 'sphere' | 'cylinder' | 'cone';
+
 export interface SceneObject {
   id: string;
   name: string;
@@ -194,7 +212,9 @@ export interface SceneObject {
   rotation: [number, number, number];
   /** 尺寸 [w,h,d]（米） */
   size: [number, number, number];
+  geometry?: SceneGeometry;
   material: { color: string; roughness?: number; metalness?: number; opacity?: number };
+  intensity?: number;
   meta?: Record<string, unknown>;
 }
 
@@ -211,6 +231,7 @@ export interface SceneGraph {
   unit: 'meter';
   objects: SceneObject[];
   cameras: CameraPreset[];
+  background?: string;
   lights?: Array<{ id: string; type: 'ambient' | 'directional' | 'point'; color: string; intensity: number }>;
 }
 
@@ -224,13 +245,14 @@ export interface SceneVersion extends BaseEntity {
 
 /** 自然语言场景操作（白名单 Operation API，禁止任意代码） */
 export type SceneOperation =
-  | { op: 'add_object'; object_type: SceneObjectType; name: string; position: [number, number, number]; size?: [number, number, number]; color?: string }
+  | { op: 'add_object'; object_type: SceneObjectType; name: string; position: [number, number, number]; size?: [number, number, number]; rotation?: [number, number, number]; geometry?: SceneGeometry; color?: string; opacity?: number; intensity?: number }
   | { op: 'delete_object'; object_id: string }
   | { op: 'set_transform'; object_id: string; position?: [number, number, number]; rotation?: [number, number, number]; relative?: boolean }
   | { op: 'set_size'; object_id: string; size: [number, number, number] }
   | { op: 'set_size_scale'; object_id: string; scale: number }
-  | { op: 'set_material'; object_id: string; color?: string; opacity?: number }
+  | { op: 'set_material'; object_id: string; color?: string; opacity?: number; roughness?: number; metalness?: number; intensity?: number }
   | { op: 'rename_object'; object_id: string; name: string }
+  | { op: 'set_background'; color: string }
   | { op: 'set_camera'; camera_id?: string; name?: string; position?: [number, number, number]; target?: [number, number, number]; fov?: number };
 
 // ---------- 资产 ----------
@@ -294,9 +316,16 @@ export interface MediaAsset extends BaseEntity {
 
 export type ScriptStatus = 'draft' | 'generating' | 'review' | 'locked';
 
+export interface ScriptReference {
+  label: string;
+  kind: 'character' | 'scene';
+  id: Id;
+}
+
 export interface Script extends BaseEntity {
   project_id: Id;
   title: string;
+  description?: string;
   logline?: string;
   status: ScriptStatus;
   version: number;
@@ -307,6 +336,9 @@ export interface Script extends BaseEntity {
     episodes?: EpisodeDraft[];
   };
   source_brief?: string; // 创意/小说/约束
+  content_text?: string;
+  references?: ScriptReference[];
+  shot_plan_version?: number;
 }
 
 export interface EpisodeDraft {
@@ -357,6 +389,7 @@ export interface Shot extends BaseEntity {
   shot_language_json: {
     shot_size?: string; // 景别
     camera_angle?: string;
+    camera_position?: string;
     camera_move?: string;
     composition?: string;
     subject_action?: string;
@@ -370,6 +403,7 @@ export interface Shot extends BaseEntity {
   last_frame_prompt?: string;
   motion_prompt?: string;
   negative_prompt?: string;
+  character_names?: string[];
   character_refs: Array<{ character_id: Id; character_version_id?: Id; look_id?: Id; state_json?: CharacterState }>;
   asset_refs: Array<{ asset_id: Id; asset_version_id?: Id; role_in_shot?: string }>;
   /** 与上一镜头的连续性关系 */
@@ -385,10 +419,25 @@ export interface Shot extends BaseEntity {
   profile_id?: Id | null;
   /** 生成时绑定的视频模型 */
   model_id?: Id | null;
+  /** 视频模型的秒数档位，独立于剪辑帧数取整 */
+  generation_duration_sec?: number | null;
+  selected_video_media_id?: Id | null;
   /** 锁定后的首帧媒体（分镜 take 锁定时回写） */
   first_frame_media_id?: Id | null;
   /** 锁定后的尾帧媒体 */
   last_frame_media_id?: Id | null;
+  /** 分镜代码动画及其导出视频 */
+  code_animation_json?: ShotCodeAnimation | null;
+}
+
+export interface ShotCodeAnimation {
+  engine: 'canvas2d';
+  code: string;
+  duration_sec: number;
+  width: number;
+  height: number;
+  updated_at: string;
+  exports?: Array<{ media_id: Id; created_at: string }>;
 }
 
 /**
@@ -504,13 +553,202 @@ export type CapabilityType =
   | 'text' | 'vision' | 'image_gen' | 'image_edit' | 'video_gen'
   | 'video_repaint' | 'tts' | 'asr' | 'voice_conversion' | '3d_gen' | 'segmentation';
 
+export type ModelProviderType =
+  | 'openai_compatible'
+  | 'openai_responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'volcengine'
+  | 'kling'
+  | 'elevenlabs'
+  | 'minimax'
+  | 'grsai'
+  | 'comfyui'
+  | 'ollama'
+  | 'vllm'
+  | 'mock'
+  | 'custom';
+
+export type ModelAuthMode =
+  | 'inherit'
+  | 'bearer'
+  | 'x-api-key'
+  | 'x-goog-api-key'
+  | 'query_key'
+  | 'custom_header'
+  | 'none';
+
+export interface ProviderAuthConfig {
+  mode?: Exclude<ModelAuthMode, 'inherit'>;
+  header_name?: string;
+  query_param?: string;
+  extra_headers?: Record<string, string>;
+}
+
+export type ModelApiProtocol =
+  // LLM
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'anthropic_claude'
+  | 'google_gemini'
+  // Image
+  | 'openai_images'
+  | 'google_gemini_image'
+  | 'grsai_image'
+  | 'comfyui_image'
+  | 'custom_image'
+  // Video
+  | 'openai_video'
+  | 'volcengine_seedance'
+  | 'grsai_video'
+  | 'kling_video'
+  | 'comfyui_video'
+  | 'custom_video'
+  // Audio / Voice
+  | 'openai_audio'
+  | 'elevenlabs_audio'
+  | 'minimax_audio'
+  | 'volcengine_audio'
+  | 'fish_audio'
+  | 'custom_audio'
+  // Builtin
+  | 'mock';
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export interface ApiEndpointSpec {
+  method: HttpMethod;
+  path: string;
+  action?: string;
+  notes?: string;
+}
+
+export interface LlmModelConfig {
+  /** 接口路径覆盖（如 /chat/completions、/responses、/messages、/models/{model}:generateContent） */
+  endpoint_path?: string;
+  /** OpenAI Responses API：是否启用 responseId / previous_response_id 上下文续接 */
+  use_response_id?: boolean;
+  /** OpenAI Responses API：是否在服务端存储响应以便按 responseId 续接 */
+  store_response?: boolean;
+  /** 推理强度（Responses / 思考模型） */
+  reasoning_effort?: '' | 'low' | 'medium' | 'high';
+  /** Anthropic Claude 请求头 anthropic-version */
+  anthropic_version?: string;
+  default_temperature?: number;
+  default_max_tokens?: number;
+  auth_mode?: ModelAuthMode;
+}
+
+export interface ImageModelConfig {
+  generate_path?: string;
+  edit_path?: string;
+  status_path?: string;
+  reference_mode?: 'auto' | 'multipart_edits' | 'json_data_url' | 'json_url';
+  supported_sizes?: string[];
+  supported_aspect_ratios?: string[];
+  default_quality?: string;
+  response_format?: 'auto' | 'url' | 'b64_json';
+}
+
+export interface VideoMaterialApiConfig {
+  enabled: boolean;
+  preset?: 'volcengine_ark' | 'rest_standard' | 'openai_files' | 'custom';
+  /** 留空则复用 Provider 的 base_url */
+  base_url?: string;
+  auth_mode?: ModelAuthMode;
+  auth_header?: string;
+  /** 上传图片/视频素材的方式 */
+  upload_mode?: 'multipart' | 'json_url' | 'json_base64';
+  file_field?: string;
+  url_field?: string;
+  group_id_field?: string;
+  /** 响应中提取素材组/素材 ID 的路径（如 id / data.id / Result.Id） */
+  id_response_path?: string;
+  /** 响应中提取素材处理状态的路径（如 status / data.status / Result.Status） */
+  status_response_path?: string;
+  ready_statuses?: string[];
+  /** 支持通过素材接口入库的媒体类型 */
+  supported_media_types?: Array<'image' | 'video' | 'audio'>;
+  default_group_id?: string;
+  /** 素材组管理接口 */
+  group_endpoints?: {
+    create?: ApiEndpointSpec;
+    list?: ApiEndpointSpec;
+    get?: ApiEndpointSpec;
+    update?: ApiEndpointSpec;
+    delete?: ApiEndpointSpec;
+  };
+  /** 素材管理接口（图片/视频/音频上传、查询、删除） */
+  material_endpoints?: {
+    upload?: ApiEndpointSpec;
+    list?: ApiEndpointSpec;
+    get?: ApiEndpointSpec;
+    delete?: ApiEndpointSpec;
+  };
+  notes?: string;
+}
+
+export type VideoGenMode = 't2v' | 'i2v' | 'v2v' | 'first_last_frame' | 'multi_ref' | 'extend' | 'repaint';
+
+export interface VideoModelConfig {
+  endpoints?: {
+    submit_path?: string;
+    status_path?: string;
+    content_path?: string;
+    cancel_path?: string;
+    poll_interval_ms?: number;
+    timeout_ms?: number;
+  };
+  supported_modes?: VideoGenMode[];
+  supported_aspect_ratios?: string[];
+  supported_resolutions?: string[];
+  /** 图生视频（I2V）图片传参方式 */
+  image_input_mode?: 'auto' | 'url' | 'base64' | 'material_id';
+  /** 视频生视频（V2V）视频传参方式 */
+  video_input_mode?: 'auto' | 'url' | 'base64' | 'material_id';
+  image_field?: string;
+  last_frame_field?: string;
+  video_field?: string;
+  reference_images_field?: string;
+  material_group_field?: string;
+  material_ids_field?: string;
+  /** 素材组与素材接口配置（方便图生视频 I2V 与视频生视频 V2V） */
+  material_api?: VideoMaterialApiConfig;
+}
+
+export interface VoicePreset {
+  id: string;
+  name: string;
+  language?: string;
+  gender?: string;
+  style?: string;
+}
+
+export interface AudioModelConfig {
+  speech_path?: string;
+  voices_path?: string;
+  clone_path?: string;
+  transcribe_path?: string;
+  default_voice?: string;
+  voices?: VoicePreset[];
+  supported_formats?: string[];
+  default_format?: string;
+  sample_rate?: number;
+  default_speed?: number;
+  min_speed?: number;
+  max_speed?: number;
+  supported_languages?: string[];
+  max_chars?: number;
+}
+
 export interface ModelProvider extends BaseEntity {
   name: string;
-  provider_type: 'openai_compatible' | 'mock' | 'comfyui' | 'ollama' | 'vllm' | 'custom' | 'grsai';
+  provider_type: ModelProviderType;
   base_url?: string;
   /** 加密保存的凭证引用（MVP：对称加密存储，前端只显示脱敏值） */
   encrypted_credential?: string | null;
   credential_masked?: string | null;
+  auth_config?: ProviderAuthConfig;
   enabled: boolean;
   notes?: string;
 }
@@ -521,14 +759,43 @@ export interface ModelConfig extends BaseEntity {
   model_id: string; // 供应商侧模型 ID
   display_name: string;
   capability: CapabilityType;
+  /** 接口协议（决定请求结构与鉴权方式） */
+  api_protocol?: ModelApiProtocol;
   enabled: boolean;
+  notes?: string;
   input_schema?: Record<string, unknown>;
+  /** LLM 专属配置（Chat / Responses responseId / Claude / Gemini） */
+  llm_config?: LlmModelConfig;
+  /** 图片生成专属配置 */
+  image_config?: ImageModelConfig;
+  /** 视频生成专属配置（含图生视频/视频生视频与素材组/素材接口） */
+  video_config?: VideoModelConfig;
+  /** 声音模型专属配置（TTS / 音色克隆 / ASR） */
+  audio_config?: AudioModelConfig;
   feature_flags?: {
     reference_image?: boolean; // 支持参考图（图生图）
     first_frame?: boolean; // 支持首帧引导
     last_frame?: boolean; // 支持尾帧引导
     duration_extend?: boolean; // 支持视频续写 EXTEND
     multi_reference?: boolean; // 支持多张参考图
+    text_to_video?: boolean; // 支持文生视频
+    image_to_video?: boolean; // 支持图生视频
+    video_to_video?: boolean; // 支持视频生视频
+    material_group?: boolean; // 支持素材组/素材引用
+    audio_sync?: boolean; // 支持音画同出
+    text_to_image?: boolean;
+    inpaint?: boolean;
+    transparent_bg?: boolean;
+    vision?: boolean;
+    json_mode?: boolean;
+    streaming?: boolean;
+    reasoning?: boolean;
+    response_id_chain?: boolean;
+    tool_calling?: boolean;
+    voice_clone?: boolean;
+    emotion_control?: boolean;
+    timestamps?: boolean;
+    multilingual?: boolean;
     seed?: boolean;
     negative_prompt?: boolean;
     [key: string]: boolean | undefined;
@@ -549,7 +816,11 @@ export interface ModelConfig extends BaseEntity {
     max_images?: number;
     /** 参考图数量上限 */
     max_input_images?: number;
+    /** 参考视频数量上限 */
+    max_input_videos?: number;
     context?: number;
+    max_tokens?: number;
+    max_chars?: number;
     concurrency?: number;
     /** 支持帧率 */
     fps?: number;
@@ -620,6 +891,7 @@ export interface Timeline extends BaseEntity {
   width: number;
   height: number;
   tracks: TimelineTrack[];
+  source?: { script_id: Id; preview_id: string };
 }
 
 export interface TimelineTrack {

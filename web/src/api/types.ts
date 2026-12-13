@@ -15,10 +15,24 @@ export interface Project extends BaseEntity {
   status: 'active' | 'archived'; workspace_id: string;
 }
 
+export interface CharacterKitSummary {
+  primary_media_id?: string | null;
+  primary_storage_uri?: string | null;
+  view_count: number;
+  expression_count: number;
+  action_count: number;
+  readiness_level: 'enough' | 'recommended' | 'insufficient';
+  expression_labels: string[];
+  action_labels: string[];
+}
+
 export interface Character extends BaseEntity {
   workspace_id: string; project_id?: string | null; name: string; handle?: string;
-  identity_profile: { age_band?: string; gender?: string; stable_appearance?: string; body_features?: string; identity_notes?: string };
-  active_version_id?: string | null; status: string;
+  identity_profile?: { age_band?: string; gender?: string; stable_appearance?: string; body_features?: string; identity_notes?: string };
+  active_version_id?: string | null;
+  face_anchor_media_id?: string | null;
+  status: string;
+  kit_summary?: CharacterKitSummary;
 }
 
 export interface CharacterLook extends BaseEntity {
@@ -50,13 +64,17 @@ export interface CharacterView extends BaseEntity {
 
 export interface CharacterExpression extends BaseEntity {
   character_id: string; label: string; media_id: string; prompt?: string; note?: string;
+  face_anchor_media_id?: string | null; reference_media_ids?: string[];
   source: 'upload' | 'ai_generated'; model_id?: string | null;
 }
 
 export interface CharacterAction extends BaseEntity {
   character_id: string; label: string; media_id: string; prompt?: string; note?: string;
-  frame_media_id?: string | null; reference_media_ids?: string[];
-  duration?: number; source: 'upload' | 'ai_generated'; model_id?: string | null;
+  frame_media_id?: string | null; last_frame_media_id?: string | null;
+  view_ids?: string[]; expression_ids?: string[]; expression_labels?: string[];
+  reference_media_ids?: string[];
+  duration?: number; aspect_ratio?: string;
+  source: 'upload' | 'ai_generated'; model_id?: string | null; image_model_id?: string | null;
 }
 
 /** 参考充分度评估 */
@@ -70,16 +88,20 @@ export interface KitReadiness {
   advice: string;
 }
 
+export type SceneGeometry = 'box' | 'sphere' | 'cylinder' | 'cone';
+
 export interface SceneObject {
   id: string; name: string; object_type: string; parent_id?: string | null;
   position: [number, number, number]; rotation: [number, number, number]; size: [number, number, number];
+  geometry?: SceneGeometry;
   material: { color: string; roughness?: number; metalness?: number; opacity?: number };
+  intensity?: number;
   meta?: Record<string, unknown>;
 }
 
 export interface CameraPreset { id: string; name: string; position: [number, number, number]; target: [number, number, number]; fov: number; locked?: boolean }
 
-export interface SceneGraph { unit: string; objects: SceneObject[]; cameras: CameraPreset[]; lights?: Array<{ id: string; type: string; color: string; intensity: number }> }
+export interface SceneGraph { unit: string; objects: SceneObject[]; cameras: CameraPreset[]; background?: string; lights?: Array<{ id: string; type: string; color: string; intensity: number }> }
 
 export interface Scene extends BaseEntity {
   workspace_id: string; project_id?: string | null; name: string; scene_mode: string; description?: string; active_version_id?: string | null;
@@ -104,14 +126,24 @@ export interface MediaAsset extends BaseEntity {
   provenance?: { task_id?: string; scene_version_id?: string; camera_id?: string; prompt?: string; model_id?: string; seed?: number; params?: Record<string, unknown> };
 }
 
+export interface ScriptReference {
+  label: string;
+  kind: 'character' | 'scene';
+  id: string;
+}
+
 export interface Script extends BaseEntity {
   project_id: string; title: string; logline?: string; status: string; version: number;
+  description?: string;
   structured_content: {
     synopsis?: string; genres?: string[];
     characters?: Array<{ name: string; bio: string }>;
     episodes?: Array<{ index: number; title: string; outline: string; story_scenes: Array<{ index: number; title: string; environment: string; time_of_day: string; summary: string }> }>;
   };
   source_brief?: string;
+  content_text?: string;
+  references?: ScriptReference[];
+  shot_plan_version?: number;
 }
 
 export interface StoryScene extends BaseEntity {
@@ -124,13 +156,33 @@ export interface Shot extends BaseEntity {
   duration_frames?: number; fps?: number;
   shot_language_json: Record<string, string | undefined>;
   first_frame_prompt?: string; last_frame_prompt?: string; motion_prompt?: string; negative_prompt?: string;
+  character_names?: string[];
   character_refs: Array<{ character_id: string; character_version_id?: string; look_id?: string; state_json?: Record<string, string> }>;
   asset_refs: Array<{ asset_id: string; asset_version_id?: string; role_in_shot?: string }>;
   continuity_type?: 'CUT' | 'CONTINUOUS' | 'EXTEND' | 'MATCH';
   budget_source?: 'ai' | 'split' | 'manual';
   split_from_shot_id?: string | null; split_part?: number | null; split_parts?: number | null;
   profile_id?: string | null; model_id?: string | null;
+  generation_duration_sec?: number | null; selected_video_media_id?: string | null;
   first_frame_media_id?: string | null; last_frame_media_id?: string | null;
+  code_animation_json?: ShotCodeAnimation | null;
+}
+
+export interface ShotCodeAnimation {
+  engine: 'canvas2d'; code: string; duration_sec: number; width: number; height: number; updated_at: string;
+  exports?: Array<{ media_id: string; created_at: string }>;
+}
+
+export interface ShotVideoVersion {
+  media_id: string;
+  storage_uri: string;
+  created_at: string;
+  duration?: number;
+}
+
+export interface DirectorShot extends Shot {
+  videos: ShotVideoVersion[];
+  video_task?: Pick<GenerationTask, 'id' | 'status' | 'progress' | 'stage' | 'error'>;
 }
 
 /** 生产配置（时长驱动的分镜生成） */
@@ -150,6 +202,8 @@ export interface ProductionProfile extends BaseEntity {
 export interface ProfileResolution {
   profile: ProductionProfile;
   model: ModelConfig | null;
+  default_video_model_id?: string;
+  default_text_model_id?: string;
   effective_max_shot_duration_sec: number;
   effective_min_shot_duration_sec: number;
   avg_shot_duration_sec: number;
@@ -207,12 +261,187 @@ export interface GenerationTask extends BaseEntity {
   started_at?: string | null; finished_at?: string | null; cost_estimate?: number;
 }
 
+export type ModelProviderType =
+  | 'openai_compatible'
+  | 'openai_responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'volcengine'
+  | 'kling'
+  | 'elevenlabs'
+  | 'minimax'
+  | 'grsai'
+  | 'comfyui'
+  | 'ollama'
+  | 'vllm'
+  | 'mock'
+  | 'custom';
+
+export type ModelAuthMode =
+  | 'inherit'
+  | 'bearer'
+  | 'x-api-key'
+  | 'x-goog-api-key'
+  | 'query_key'
+  | 'custom_header'
+  | 'none';
+
+export interface ProviderAuthConfig {
+  mode?: Exclude<ModelAuthMode, 'inherit'>;
+  header_name?: string;
+  query_param?: string;
+  extra_headers?: Record<string, string>;
+}
+
+export type ModelApiProtocol =
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'anthropic_claude'
+  | 'google_gemini'
+  | 'openai_images'
+  | 'google_gemini_image'
+  | 'grsai_image'
+  | 'comfyui_image'
+  | 'custom_image'
+  | 'openai_video'
+  | 'volcengine_seedance'
+  | 'grsai_video'
+  | 'kling_video'
+  | 'comfyui_video'
+  | 'custom_video'
+  | 'openai_audio'
+  | 'elevenlabs_audio'
+  | 'minimax_audio'
+  | 'volcengine_audio'
+  | 'fish_audio'
+  | 'custom_audio'
+  | 'mock';
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export interface ApiEndpointSpec {
+  method: HttpMethod;
+  path: string;
+  action?: string;
+  notes?: string;
+}
+
+export interface LlmModelConfig {
+  endpoint_path?: string;
+  use_response_id?: boolean;
+  store_response?: boolean;
+  reasoning_effort?: '' | 'low' | 'medium' | 'high';
+  anthropic_version?: string;
+  default_temperature?: number;
+  default_max_tokens?: number;
+  auth_mode?: ModelAuthMode;
+}
+
+export interface ImageModelConfig {
+  generate_path?: string;
+  edit_path?: string;
+  status_path?: string;
+  reference_mode?: 'auto' | 'multipart_edits' | 'json_data_url' | 'json_url';
+  supported_sizes?: string[];
+  supported_aspect_ratios?: string[];
+  default_quality?: string;
+  response_format?: 'auto' | 'url' | 'b64_json';
+}
+
+export interface VideoMaterialApiConfig {
+  enabled: boolean;
+  preset?: 'volcengine_ark' | 'rest_standard' | 'openai_files' | 'custom';
+  base_url?: string;
+  auth_mode?: ModelAuthMode;
+  auth_header?: string;
+  upload_mode?: 'multipart' | 'json_url' | 'json_base64';
+  file_field?: string;
+  url_field?: string;
+  group_id_field?: string;
+  id_response_path?: string;
+  status_response_path?: string;
+  ready_statuses?: string[];
+  supported_media_types?: Array<'image' | 'video' | 'audio'>;
+  default_group_id?: string;
+  group_endpoints?: {
+    create?: ApiEndpointSpec;
+    list?: ApiEndpointSpec;
+    get?: ApiEndpointSpec;
+    update?: ApiEndpointSpec;
+    delete?: ApiEndpointSpec;
+  };
+  material_endpoints?: {
+    upload?: ApiEndpointSpec;
+    list?: ApiEndpointSpec;
+    get?: ApiEndpointSpec;
+    delete?: ApiEndpointSpec;
+  };
+  notes?: string;
+}
+
+export type VideoGenMode = 't2v' | 'i2v' | 'v2v' | 'first_last_frame' | 'multi_ref' | 'extend' | 'repaint';
+
+export interface VideoModelConfig {
+  endpoints?: {
+    submit_path?: string;
+    status_path?: string;
+    content_path?: string;
+    cancel_path?: string;
+    poll_interval_ms?: number;
+    timeout_ms?: number;
+  };
+  supported_modes?: VideoGenMode[];
+  supported_aspect_ratios?: string[];
+  supported_resolutions?: string[];
+  image_input_mode?: 'auto' | 'url' | 'base64' | 'material_id';
+  video_input_mode?: 'auto' | 'url' | 'base64' | 'material_id';
+  image_field?: string;
+  last_frame_field?: string;
+  video_field?: string;
+  reference_images_field?: string;
+  material_group_field?: string;
+  material_ids_field?: string;
+  material_api?: VideoMaterialApiConfig;
+}
+
+export interface VoicePreset {
+  id: string;
+  name: string;
+  language?: string;
+  gender?: string;
+  style?: string;
+}
+
+export interface AudioModelConfig {
+  speech_path?: string;
+  voices_path?: string;
+  clone_path?: string;
+  transcribe_path?: string;
+  default_voice?: string;
+  voices?: VoicePreset[];
+  supported_formats?: string[];
+  default_format?: string;
+  sample_rate?: number;
+  default_speed?: number;
+  min_speed?: number;
+  max_speed?: number;
+  supported_languages?: string[];
+  max_chars?: number;
+}
+
 export interface ModelProvider extends BaseEntity {
-  name: string; provider_type: string; base_url?: string; credential_masked?: string | null; enabled: boolean; notes?: string;
+  name: string; provider_type: ModelProviderType | string; base_url?: string; credential_masked?: string | null;
+  auth_config?: ProviderAuthConfig; enabled: boolean; notes?: string;
 }
 
 export interface ModelConfig extends BaseEntity {
   provider_id: string; name: string; model_id: string; display_name: string; capability: string; enabled: boolean;
+  api_protocol?: ModelApiProtocol;
+  notes?: string;
+  llm_config?: LlmModelConfig;
+  image_config?: ImageModelConfig;
+  video_config?: VideoModelConfig;
+  audio_config?: AudioModelConfig;
   feature_flags?: Record<string, boolean>; limits?: Record<string, unknown>;
   license_profile?: Record<string, unknown>; cost_profile?: Record<string, unknown>; is_default?: boolean;
 }

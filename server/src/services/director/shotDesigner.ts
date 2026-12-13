@@ -96,7 +96,7 @@ export async function designShotsForScene(opts: {
     sceneBudget.shotDurationSec = Math.round((sceneBudget.durationSec / sceneBudget.shotCount) * 100) / 100;
   }
 
-  const { adapter, model } = await resolveLLM(opts.textModelId ?? profile.text_model_id ?? undefined);
+  const { adapter, model } = await resolveLLM(opts.textModelId ?? profile.text_model_id ?? undefined, project.id);
   const drafts = await generateSceneDrafts({ adapter, scene, sceneBudget, resolved });
 
   // replace：先删除该场次的既有镜头；append：保留并接在后面

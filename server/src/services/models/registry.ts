@@ -9,6 +9,7 @@ import { DB_DIR } from '../../config.js';
 import { col } from '../../core/store.js';
 import { newId, nowIso } from '../../core/ids.js';
 import type { CapabilityType, Id, ModelConfig, ModelProvider, Project } from '../../domain/types.js';
+import { joinEndpointUrl, resolveAuth } from './auth.js';
 
 // ---------- 凭证加密（AES-256-GCM，密钥存于数据目录，不入库不入日志） ----------
 
@@ -61,9 +62,13 @@ export function getModel(modelId: string): ModelConfig | undefined {
   return col<ModelConfig>('model_configs').get(modelId);
 }
 
+function supportsCapability(model: ModelConfig, capability: string): boolean {
+  return model.capability === capability || (capability === 'text' && model.capability === 'vision');
+}
+
 /** 按能力选择默认启用的模型（RoutingPolicy MVP：能力匹配 -> enabled -> 默认标记） */
 export function routeModel(capability: CapabilityType, preferredModelId?: string): ModelConfig | null {
-  const models = listModels().filter((m) => m.enabled && m.capability === capability);
+  const models = listModels().filter((m) => m.enabled && supportsCapability(m, capability));
   if (preferredModelId) {
     const hit = models.find((m) => m.id === preferredModelId);
     if (hit) return hit;
@@ -71,7 +76,9 @@ export function routeModel(capability: CapabilityType, preferredModelId?: string
   // 真实模型优先，避免内置 Mock 的历史 default 标记遮蔽已接入的 Provider。
   const realModels = models.filter((m) => getProvider(m.provider_id)?.provider_type !== 'mock');
   const candidates = realModels.length ? realModels : models;
-  return candidates.find((m) => m.is_default) ?? candidates[0] ?? null;
+  const exact = candidates.filter((m) => m.capability === capability);
+  const defaults = exact.length ? exact : candidates;
+  return defaults.find((m) => m.is_default) ?? defaults[0] ?? null;
 }
 
 /**
@@ -81,13 +88,13 @@ export function routeModel(capability: CapabilityType, preferredModelId?: string
 export function routeModelForProject(capability: CapabilityType, projectId?: Id | null, preferredModelId?: string): ModelConfig | null {
   if (preferredModelId) {
     const m = getModel(preferredModelId);
-    if (m && m.enabled && m.capability === capability) return routeModel(capability, preferredModelId);
+    if (m?.enabled && supportsCapability(m, capability)) return m;
   }
   const project = projectId ? col<Project>('projects').get(projectId) : undefined;
   const boundId = project?.model_bindings?.[capability];
   if (boundId) {
     const bound = getModel(boundId);
-    if (bound && bound.enabled && bound.capability === capability) return routeModel(capability, boundId);
+    if (bound?.enabled && supportsCapability(bound, capability)) return bound;
   }
   return routeModel(capability, preferredModelId);
 }
@@ -100,7 +107,7 @@ export function validateModelBindings(bindings: Partial<Record<CapabilityType, I
     const m = getModel(modelId);
     if (!m) throw new Error(`绑定的模型 ${modelId} 不存在`);
     if (!m.enabled) throw new Error(`模型「${m.display_name}」已停用，不能绑定为项目的 ${capability} 模型`);
-    if (m.capability !== capability) {
+    if (!supportsCapability(m, capability)) {
       throw new Error(`模型「${m.display_name}」的能力是 ${m.capability}，不能绑定为项目的 ${capability} 模型`);
     }
   }
@@ -110,24 +117,35 @@ export function getProvider(providerId: string): ModelProvider | undefined {
   return col<ModelProvider>('model_providers').get(providerId);
 }
 
-/** 解析某模型可用的 LLM 适配器 */
-export async function resolveLLM(preferredModelId?: string): Promise<{
+type LlmCapability = Extract<CapabilityType, 'text' | 'vision'>;
+
+async function resolveLLMForCapability(capability: LlmCapability, preferredModelId?: string, projectId?: Id | null): Promise<{
   adapter: import('../llm/adapter.js').LLMAdapter;
   model: ModelConfig;
   provider: ModelProvider;
 }> {
   const { createLLMAdapter } = await import('../llm/adapter.js');
-  const model = routeModel('text', preferredModelId);
+  const model = routeModelForProject(capability, projectId, preferredModelId);
   if (!model) {
-    // 真实 Provider 未配置时继续允许离线文本工作流使用内置 Mock。
+    // 真实 Provider 未配置时继续允许对应的离线 LLM 工作流使用内置 Mock。
     const builtin = ensureBuiltinProviders();
-    const mockModel = builtin.mockText;
+    const mockModel = capability === 'vision' ? builtin.vision : builtin.mockText;
     const provider = getProvider(mockModel.provider_id)!;
     return { adapter: createLLMAdapter(provider, null, mockModel.model_id), model: mockModel, provider };
   }
   const provider = getProvider(model.provider_id)!;
   const apiKey = decryptSecret(provider.encrypted_credential);
-  return { adapter: createLLMAdapter(provider, apiKey, model.model_id), model, provider };
+  return { adapter: createLLMAdapter(provider, apiKey, model.model_id, model), model, provider };
+}
+
+/** 解析可处理文本输入的 LLM，接受纯文本或多模态模型。 */
+export async function resolveLLM(preferredModelId?: string, projectId?: Id | null) {
+  return resolveLLMForCapability('text', preferredModelId, projectId);
+}
+
+/** 解析多模态模型，用于包含图片输入的任务。 */
+export async function resolveVisionLLM(preferredModelId?: string) {
+  return resolveLLMForCapability('vision', preferredModelId);
 }
 
 // ==================== 视频能力上限（PRD《时长驱动的分镜生成》§0.1 决策 Q1） ====================
@@ -225,10 +243,14 @@ export function alignDurationToModel(model: ModelConfig, durationSec: number): D
   const limits = videoLimits(model);
   const max = limits.max_duration!;
   const min = limits.min_duration ?? 1;
-  let d = durationSec;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) throw new Error('视频时长需要大于 0');
+  let d = Math.max(min, durationSec);
   let reason: string | undefined;
 
-  const supported = (limits.supported_durations ?? []).filter((v) => typeof v === 'number' && v > 0).sort((a, b) => a - b);
+  const supported = (limits.supported_durations ?? []).filter((v) => Number.isFinite(v) && v >= min && v <= max).sort((a, b) => a - b);
+  if (limits.supported_durations?.length && !supported.length) {
+    throw new Error(`模型「${model.display_name}」没有可用的时长档位`);
+  }
   if (supported.length) {
     const hit = supported.find((v) => v >= d - 1e-6);
     if (!hit) {
@@ -240,13 +262,13 @@ export function alignDurationToModel(model: ModelConfig, durationSec: number): D
       reason = `已对齐到模型支持的时长档位 ${hit}s`;
       d = hit;
     }
-  } else if (limits.duration_step && limits.duration_step > 1) {
+  } else if (limits.duration_step && limits.duration_step > 0) {
     const step = limits.duration_step;
-    const snapped = min + Math.ceil((d - min) / step - 1e-9) * step;
-    if (snapped !== d) {
+    const snapped = Number((min + Math.ceil((d - min) / step - 1e-9) * step).toFixed(6));
+    if (Math.abs(snapped - d) > 1e-6) {
       reason = `已按模型时长步进 ${step}s 对齐到 ${snapped}s`;
-      d = snapped;
     }
+    d = snapped;
   }
 
   if (d > max + 1e-6) {
@@ -266,26 +288,115 @@ export async function testProvider(provider: ModelProvider): Promise<{ ok: boole
   if (provider.provider_type === 'mock') {
     return { ok: true, detail: 'Mock Provider 就绪（离线模拟，无需网络）' };
   }
-  if (provider.provider_type === 'openai_compatible') {
-    const base = (provider.base_url ?? '').replace(/\/$/, '');
-    if (!base) return { ok: false, detail: '未配置 base_url' };
-    const apiKey = decryptSecret(provider.encrypted_credential);
-    try {
-      const res = await fetch(`${base}/models`, {
-        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-        signal: AbortSignal.timeout(10000),
-      });
-      if (res.ok) {
-        const json = (await res.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null;
-        const count = json?.data?.length ?? 0;
-        return { ok: true, detail: `连接成功，可用模型 ${count} 个` };
+  const base = (provider.base_url ?? '').trim().replace(/\/+$/, '');
+  if (!base) return { ok: false, detail: '未配置 base_url' };
+  const apiKey = decryptSecret(provider.encrypted_credential);
+  const auth = resolveAuth(provider, apiKey);
+
+  // 不同类型供应商的探测路径
+  let probePath = '/models';
+  const extraHeaders: Record<string, string> = {};
+  if (provider.provider_type === 'comfyui') {
+    probePath = '/system_stats';
+  } else if (provider.provider_type === 'anthropic') {
+    probePath = '/models';
+    extraHeaders['anthropic-version'] = '2023-06-01';
+  } else if (provider.provider_type === 'gemini') {
+    probePath = '/models';
+  } else if (provider.provider_type === 'elevenlabs') {
+    probePath = '/voices';
+  } else if (provider.provider_type === 'grsai') {
+    probePath = '';
+  }
+
+  try {
+    const url = probePath ? joinEndpointUrl(base, probePath, auth.queryParams) : base;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { ...extraHeaders, ...auth.headers },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        data?: unknown[];
+        models?: unknown[];
+        voices?: unknown[];
+      } | null;
+      const count = json?.data?.length ?? json?.models?.length ?? json?.voices?.length;
+      if (typeof count === 'number') {
+        return { ok: true, detail: `连接成功，发现可用项 ${count} 个` };
       }
-      return { ok: false, detail: `HTTP ${res.status}` };
+      return { ok: true, detail: `连接成功（HTTP ${res.status}）` };
+    }
+    // 部分私有/自定义视频或声音网关不开放 GET /models，但能连通并返回 404/405
+    if ((provider.provider_type === 'grsai' || provider.provider_type === 'volcengine' || provider.provider_type === 'kling' || provider.provider_type === 'minimax' || provider.provider_type === 'custom') && (res.status === 404 || res.status === 405)) {
+      return { ok: true, detail: `端点可达（HTTP ${res.status}，该网关未开放 /models 列表接口，可在具体模型中测试）` };
+    }
+    return { ok: false, detail: `HTTP ${res.status}` };
+  } catch (e) {
+    return { ok: false, detail: `连接失败: ${(e as Error).message.slice(0, 120)}` };
+  }
+}
+
+/** 单模型级协议测试（LLM 真发一次最小对话验证协议与 responseId；其他能力校验端点与配置） */
+export async function testModel(model: ModelConfig): Promise<{ ok: boolean; detail: string; response_id?: string }> {
+  const provider = getProvider(model.provider_id);
+  if (!provider) return { ok: false, detail: '关联的供应商不存在' };
+  if (provider.provider_type === 'mock') {
+    return { ok: true, detail: `Mock 模型「${model.display_name}」就绪` };
+  }
+  if (!provider.base_url) {
+    return { ok: false, detail: `供应商「${provider.name}」未配置 base_url` };
+  }
+  const apiKey = decryptSecret(provider.encrypted_credential);
+
+  if (model.capability === 'text' || model.capability === 'vision') {
+    try {
+      const { createLLMAdapter, resolveLlmProtocol } = await import('../llm/adapter.js');
+      const protocol = resolveLlmProtocol(provider, model);
+      const adapter = createLLMAdapter(provider, apiKey, model.model_id, model);
+      const result = adapter.chatWithMeta
+        ? await adapter.chatWithMeta('You are a connectivity probe.', 'Reply with OK only.', { maxTokens: 16, temperature: 0 })
+        : { text: await adapter.chatText('You are a connectivity probe.', 'Reply with OK only.', { maxTokens: 16, temperature: 0 }) };
+      const preview = result.text.trim().slice(0, 60) || '(空响应)';
+      const actualProtocol = result.protocol ?? protocol;
+      const fallbackNote = actualProtocol === protocol ? '' : `（已从 ${protocol} 回退）`;
+      return {
+        ok: true,
+        response_id: result.responseId,
+        detail: result.responseId
+          ? `协议 ${actualProtocol} 调用成功${fallbackNote}，responseId=${result.responseId}，回复：${preview}`
+          : `协议 ${actualProtocol} 调用成功${fallbackNote}，回复：${preview}`,
+      };
     } catch (e) {
-      return { ok: false, detail: `连接失败: ${(e as Error).message.slice(0, 120)}` };
+      return { ok: false, detail: (e as Error).message.slice(0, 240) };
     }
   }
-  return { ok: false, detail: `暂不支持的 Provider 类型: ${provider.provider_type}` };
+
+  // 图片 / 视频 / 声音模型：先测供应商可达性 + 输出配置校验摘要
+  const provRes = await testProvider(provider);
+  const summary: string[] = [];
+  if (model.capability === 'video_gen' || model.capability === 'video_repaint') {
+    const maxDur = model.limits?.max_duration;
+    if (maxDur) summary.push(`最长 ${maxDur}s`);
+    const mat = model.video_config?.material_api;
+    if (mat?.enabled) {
+      const gCount = Object.values(mat.group_endpoints ?? {}).filter((e) => e?.path).length;
+      const mCount = Object.values(mat.material_endpoints ?? {}).filter((e) => e?.path).length;
+      summary.push(`素材组接口 ${gCount} 个 / 素材接口 ${mCount} 个`);
+    }
+  } else if (model.capability === 'image_gen' || model.capability === 'image_edit') {
+    summary.push(`生图路径 ${model.image_config?.generate_path || '/images/generations'}`);
+    if (model.image_config?.edit_path) summary.push(`编辑路径 ${model.image_config.edit_path}`);
+  } else if (model.capability === 'tts' || model.capability === 'voice_conversion' || model.capability === 'asr') {
+    summary.push(`语音路径 ${model.audio_config?.speech_path || '/audio/speech'}`);
+    if (model.audio_config?.default_voice) summary.push(`默认音色 ${model.audio_config.default_voice}`);
+  }
+
+  return {
+    ok: provRes.ok,
+    detail: summary.length ? `${provRes.detail}｜${summary.join('，')}` : provRes.detail,
+  };
 }
 
 // ---------- 内置 Provider / Model 初始化 ----------

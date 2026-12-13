@@ -4,8 +4,13 @@ import { col } from '../core/store.js';
 import { newId, nowIso } from '../core/ids.js';
 import { submitTask, taskById } from '../services/tasks/taskEngine.js';
 import { actorOf, audit, h, HttpError, listQuery, ok, parseId } from './helpers.js';
-import type { Script, Shot, StoryboardTake, StoryScene, Project } from '../domain/types.js';
+import type { MediaAsset, Project, Script, Shot, StoryboardTake, StoryScene } from '../domain/types.js';
 import { ensureProfile, findProfile, profileStore } from '../services/director/productionProfile.js';
+import { DEFAULT_FPS } from '../services/director/shotCompat.js';
+import { secondsToFrames, framesToSeconds } from '../services/duration/budget.js';
+import { screenplayInput } from '../services/director/screenplay.js';
+import { alignDurationToModel, assertVideoCapability, resolveVideoModelForProject, validateModelBindings, videoLimits } from '../services/models/registry.js';
+import { findUsableShotVideo, shotVideoCandidates } from '../services/director/timelineAssembly.js';
 
 export const directorRouter = Router();
 
@@ -19,20 +24,57 @@ directorRouter.get('/scripts', h(async (req, res) => {
 directorRouter.post('/scripts', h(async (req, res) => {
   const body = req.body as Partial<Script>;
   if (!body.project_id) throw new HttpError(400, '缺少 project_id');
+  if (body.description !== undefined && typeof body.description !== 'string') throw new HttpError(400, '剧本描述应为文本');
+  let screenplay = {};
+  if (body.content_text !== undefined) {
+    if (!col<Project>('projects').get(body.project_id)) throw new HttpError(404, '项目不存在');
+    try { screenplay = screenplayInput(body.project_id, body.content_text, body.references); }
+    catch (err) { throw new HttpError(400, (err as Error).message); }
+  }
   const script = col<Script>('scripts').insert({
     id: newId('script'),
     created_at: nowIso(),
     updated_at: nowIso(),
     project_id: body.project_id,
     title: body.title ?? '未命名剧本',
+    description: body.description,
     logline: body.logline,
     status: 'draft',
     version: 1,
     structured_content: body.structured_content ?? { synopsis: '', characters: [], episodes: [] },
     source_brief: body.source_brief,
+    ...screenplay,
   } as Script);
   audit(actorOf(req), 'create', 'script', script.id);
   ok(res, script);
+}));
+
+directorRouter.post('/scripts/draft', h(async (req, res) => {
+  const body = req.body as {
+    project_id?: string; target?: 'description' | 'body'; title?: string; description?: string;
+    brief?: string; content_text?: string; references?: unknown; text_model_id?: string;
+  };
+  const project = col<Project>('projects').get(body.project_id ?? '');
+  if (!project) throw new HttpError(404, '项目不存在');
+  const target = body.target === undefined ? 'body' : body.target;
+  if (target !== 'description' && target !== 'body') throw new HttpError(400, '请选择生成剧本描述或正文');
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
+  const content = body.content_text ?? '';
+  if (typeof content !== 'string') throw new HttpError(400, '请提供剧本正文');
+  if (!title && !description && !brief && !content.trim()) throw new HttpError(400, '请填写创作要求、标题、描述或正文');
+  let source;
+  try {
+    source = target === 'description' ? { content_text: content } : screenplayInput(project.id, content, body.references);
+    validateModelBindings({ text: body.text_model_id });
+  } catch (err) { throw new HttpError(400, (err as Error).message); }
+  const task = submitTask({
+    task_type: 'script.write', queue: 'GPU-VISION', project_id: project.id,
+    input: { target, title, description, brief, ...source, text_model_id: body.text_model_id },
+    max_retries: 0,
+  });
+  ok(res, { task_id: task.id });
 }));
 
 directorRouter.get('/scripts/:id', h(async (req, res) => {
@@ -42,10 +84,21 @@ directorRouter.get('/scripts/:id', h(async (req, res) => {
 }));
 
 directorRouter.patch('/scripts/:id', h(async (req, res) => {
-  const patch = { ...(req.body as Partial<Script>) };
+  const { expected_version, ...patch } = req.body as Partial<Script> & { expected_version?: number };
   delete patch.id;
+  delete patch.project_id;
+  delete patch.shot_plan_version;
   const cur = col<Script>('scripts').get(parseId(req));
   if (!cur) throw new HttpError(404, '剧本不存在');
+  if (expected_version !== undefined && expected_version !== cur.version) throw new HttpError(409, '剧本已在其他窗口更新，请重新打开剧本');
+  if (patch.description !== undefined && typeof patch.description !== 'string') throw new HttpError(400, '剧本描述应为文本');
+  if (patch.content_text !== undefined || patch.references !== undefined) {
+    let updated;
+    try { updated = screenplayInput(cur.project_id, patch.content_text ?? cur.content_text, patch.references ?? cur.references); }
+    catch (err) { throw new HttpError(400, (err as Error).message); }
+    const changed = updated.content_text !== cur.content_text || JSON.stringify(updated.references) !== JSON.stringify(cur.references ?? []);
+    Object.assign(patch, updated, { version: cur.version + Number(changed) });
+  }
   const updated = col<Script>('scripts').update(cur.id, { ...patch, version: (patch.version ?? cur.version) });
   audit(actorOf(req), 'update', 'script', cur.id);
   ok(res, updated);
@@ -194,6 +247,10 @@ directorRouter.post('/shots', h(async (req, res) => {
   const body = req.body as Partial<Shot>;
   if (!body.project_id || !body.story_scene_id) throw new HttpError(400, '缺少 project_id / story_scene_id');
   const siblings = col<Shot>('shots').find((s) => s.story_scene_id === body.story_scene_id);
+  const fps = col<Project>('projects').get(body.project_id)?.fps || DEFAULT_FPS;
+  const duration = body.duration ?? 3;
+  if (!Number.isFinite(duration) || duration <= 0) throw new HttpError(400, '镜头时长需要大于 0');
+  const frames = secondsToFrames(duration, fps);
   const shot = col<Shot>('shots').insert({
     id: newId('shot'),
     created_at: nowIso(),
@@ -202,7 +259,11 @@ directorRouter.post('/shots', h(async (req, res) => {
     story_scene_id: body.story_scene_id,
     order_no: body.order_no ?? siblings.length + 1,
     title: body.title ?? `镜头 ${siblings.length + 1}`,
-    duration: body.duration ?? 3,
+    duration: framesToSeconds(frames, fps),
+    duration_frames: frames,
+    fps,
+    continuity_type: 'CUT',
+    budget_source: 'manual',
     status: 'draft',
     shot_language_json: body.shot_language_json ?? {},
     first_frame_prompt: body.first_frame_prompt,
@@ -226,8 +287,33 @@ directorRouter.get('/shots/:id', h(async (req, res) => {
 directorRouter.patch('/shots/:id', h(async (req, res) => {
   const patch = { ...(req.body as Partial<Shot>) };
   delete patch.id;
-  const updated = col<Shot>('shots').update(parseId(req), patch);
-  if (!updated) throw new HttpError(404, '镜头不存在');
+  delete patch.selected_video_media_id;
+  delete patch.generation_duration_sec;
+  const id = parseId(req);
+  const current = col<Shot>('shots').get(id);
+  if (!current) throw new HttpError(404, '镜头不存在');
+  if (patch.code_animation_json !== undefined) {
+    const animation = patch.code_animation_json;
+    if (animation !== null && (!animation || animation.engine !== 'canvas2d' || typeof animation.code !== 'string'
+      || animation.code.length > 50_000 || !Number.isFinite(animation.duration_sec) || animation.duration_sec <= 0
+      || !Number.isInteger(animation.width) || animation.width < 160 || animation.width > 1920
+      || !Number.isInteger(animation.height) || animation.height < 90 || animation.height > 1080
+      || !Array.isArray(animation.exports ?? []) || (animation.exports ?? []).some((item) => typeof item?.media_id !== 'string'))) {
+      throw new HttpError(400, '代码动画数据格式无效');
+    }
+  }
+  if (patch.duration !== undefined || patch.duration_frames !== undefined || patch.fps !== undefined) {
+    const fps = patch.fps ?? (current.fps || DEFAULT_FPS);
+    if (!Number.isFinite(fps) || fps <= 0) throw new HttpError(400, '镜头帧率需要大于 0');
+    if (patch.duration !== undefined && (!Number.isFinite(patch.duration) || patch.duration <= 0)) throw new HttpError(400, '镜头时长需要大于 0');
+    const frames = patch.duration_frames ?? (patch.duration !== undefined
+      ? secondsToFrames(patch.duration, fps)
+      : current.duration_frames ?? secondsToFrames(current.duration, fps));
+    if (!Number.isInteger(frames) || frames <= 0) throw new HttpError(400, '镜头帧数需要为正整数');
+    Object.assign(patch, { fps, duration_frames: frames, duration: framesToSeconds(frames, fps) });
+    if (frames !== current.duration_frames || fps !== current.fps) patch.generation_duration_sec = null;
+  }
+  const updated = col<Shot>('shots').update(id, patch)!;
   audit(actorOf(req), 'update', 'shot', parseId(req));
   ok(res, updated);
 }));
@@ -299,6 +385,11 @@ directorRouter.post('/shots/:id/storyboards/generate', h(async (req, res) => {
         take_id: take.id,
         prompt: take.prompt,
         frame_type: frameType,
+        reference_image_media_id: frameType === 'last' ? shot.first_frame_media_id ?? undefined : undefined,
+        reference_video_media_ids: shot.character_refs.map((ref) => {
+          const action = ref.state_json?.action_id ? col('character_actions').get(ref.state_json.action_id) : undefined;
+          return action?.media_id;
+        }).filter((mediaId): mediaId is string => typeof mediaId === 'string'),
         seed: take.seed,
         task_id: undefined,
       },
@@ -317,10 +408,14 @@ directorRouter.post('/takes/:id/select', h(async (req, res) => {
   const take = col<StoryboardTake>('storyboard_takes').get(parseId(req));
   if (!take) throw new HttpError(404, 'Take 不存在');
   const status = (req.body as { status?: StoryboardTake['approval_status'] }).status ?? 'selected';
+  if (!['candidate', 'selected', 'locked', 'rejected'].includes(status)) throw new HttpError(400, '无效的参考帧状态');
   if (status === 'locked' && !take.image_media_id) throw new HttpError(400, 'Take 还没有生成结果，无法锁定');
-  // 同 shot+frame_type 的其它 take 退回 candidate
-  for (const t of col<StoryboardTake>('storyboard_takes').find((x) => x.shot_id === take.shot_id && x.frame_type === take.frame_type && x.id !== take.id && x.approval_status === status)) {
-    col<StoryboardTake>('storyboard_takes').update(t.id, { approval_status: 'candidate' });
+  // 同一类型只保留一个采用的候选，避免镜头字段与候选状态不一致。
+  if (status === 'locked' || status === 'selected') {
+    for (const t of col<StoryboardTake>('storyboard_takes').find((x) => x.shot_id === take.shot_id && x.frame_type === take.frame_type
+      && x.id !== take.id && (x.approval_status === 'locked' || x.approval_status === 'selected'))) {
+      col<StoryboardTake>('storyboard_takes').update(t.id, { approval_status: 'candidate' });
+    }
   }
   const updated = col<StoryboardTake>('storyboard_takes').update(take.id, { approval_status: status });
   // 锁定/选定后回写镜头的首/尾帧媒体（便于画布与批量流程直接引用）
@@ -331,6 +426,14 @@ directorRouter.post('/takes/:id/select', h(async (req, res) => {
         ? { first_frame_media_id: take.image_media_id }
         : {};
     if (Object.keys(patch).length) col<Shot>('shots').update(take.shot_id, patch);
+  } else if (status === 'candidate' || status === 'rejected') {
+    const shot = col<Shot>('shots').get(take.shot_id);
+    const field = take.frame_type === 'first' ? 'first_frame_media_id' : take.frame_type === 'last' ? 'last_frame_media_id' : undefined;
+    if (field && shot?.[field] === take.image_media_id) {
+      const replacement = col<StoryboardTake>('storyboard_takes').find((item) => item.shot_id === take.shot_id && item.frame_type === take.frame_type
+        && item.id !== take.id && (item.approval_status === 'locked' || item.approval_status === 'selected') && Boolean(item.image_media_id));
+      col<Shot>('shots').update(take.shot_id, { [field]: replacement[0]?.image_media_id ?? null });
+    }
   }
   audit(actorOf(req), `take_${status}`, 'storyboard_take', take.id);
   ok(res, updated);
@@ -343,6 +446,45 @@ directorRouter.delete('/takes/:id', h(async (req, res) => {
   ok(res, { deleted: col<StoryboardTake>('storyboard_takes').delete(take.id) });
 }));
 
+directorRouter.post('/shots/:id/animation-script/generate', h(async (req, res) => {
+  const id = parseId(req);
+  const shot = col<Shot>('shots').get(id);
+  if (!shot) throw new HttpError(404, '镜头不存在');
+  const body = req.body as { mode?: 'shot' | 'scene'; text_model_id?: string };
+  const scene = col<StoryScene>('story_scenes').get(shot.story_scene_id);
+  if (body.mode === 'scene' && !scene?.scene_id) throw new HttpError(400, '请先为该镜头关联场景');
+  const project = col<Project>('projects').get(shot.project_id);
+  if (!project) throw new HttpError(404, '项目不存在');
+  const task = submitTask({
+    task_type: 'director.animation_script.generate',
+    queue: 'GPU-VISION',
+    project_id: project.id,
+    model_id: body.text_model_id ?? undefined,
+    input: { shot_id: shot.id, mode: body.mode === 'scene' ? 'scene' : 'shot', text_model_id: body.text_model_id },
+    max_retries: 0,
+  });
+  audit(actorOf(req), 'generate_animation_script', 'shot', shot.id, { mode: body.mode ?? 'shot' });
+  ok(res, { task_id: task.id });
+}));
+
+directorRouter.post('/shots/:id/animation-export', h(async (req, res) => {
+  const id = parseId(req);
+  const shot = col<Shot>('shots').get(id);
+  if (!shot) throw new HttpError(404, '镜头不存在');
+  const mediaId = (req.body as { media_id?: unknown }).media_id;
+  const media = typeof mediaId === 'string' ? col('media_assets').get(mediaId) : undefined;
+  const project = col<Project>('projects').get(shot.project_id);
+  if (!media || media.media_type !== 'video' || media.workspace_id !== project?.workspace_id) {
+    throw new HttpError(400, '导出文件必须是当前工作区的视频');
+  }
+  const animation = shot.code_animation_json;
+  if (!animation) throw new HttpError(409, '请先保存代码动画');
+  const exports = [...(animation.exports ?? []).filter((item) => item.media_id !== media.id), { media_id: media.id, created_at: nowIso() }];
+  const updated = col<Shot>('shots').update(id, { code_animation_json: { ...animation, exports } });
+  audit(actorOf(req), 'attach_animation_export', 'shot', shot.id, { media_id: media.id });
+  ok(res, updated);
+}));
+
 /**
  * 镜头视频生成任务。
  * 提交前做能力校验（时长上限 / 首尾帧能力），超限显式拒绝而非静默截断
@@ -353,22 +495,92 @@ directorRouter.post('/shots/:id/generate_video', h(async (req, res) => {
   const shot = col<Shot>('shots').get(shotId);
   if (!shot) throw new HttpError(404, '镜头不存在');
   const body = req.body as {
-    mode?: 't2v' | 'i2v' | 'first_last';
+    mode?: 't2v' | 'i2v' | 'first_last' | 'v2v' | 'auto';
     motion?: string; duration?: number; fps?: number; seed?: number;
     first_frame_media_id?: string; last_frame_media_id?: string; model_id?: string;
+    modification_prompt?: string; reference_image_media_ids?: string[];
+    source_video_media_id?: string; uploaded_video_media_id?: string;
   };
-  const { resolveVideoModelForProject, alignDurationToModel, assertVideoCapability } = await import('../services/models/registry.js');
-  const needLast = body.mode === 'first_last';
+  if (body.mode !== undefined && !['t2v', 'i2v', 'first_last', 'v2v', 'auto'].includes(body.mode)) {
+    throw new HttpError(400, '视频生成模式无效');
+  }
+  if ((body.source_video_media_id !== undefined && typeof body.source_video_media_id !== 'string')
+    || (body.uploaded_video_media_id !== undefined && typeof body.uploaded_video_media_id !== 'string')) {
+    throw new HttpError(400, '源视频媒体 ID 格式无效');
+  }
+  if (body.modification_prompt !== undefined && (typeof body.modification_prompt !== 'string' || body.modification_prompt.length > 1200)) {
+    throw new HttpError(400, '视频修改说明最多 1200 字');
+  }
+  const modificationPrompt = body.modification_prompt?.trim();
+  if (body.modification_prompt !== undefined && !modificationPrompt) throw new HttpError(400, '请填写视频修改说明');
+  const referenceIds = body.reference_image_media_ids ?? [];
+  if (!Array.isArray(referenceIds) || referenceIds.some((id) => typeof id !== 'string')) throw new HttpError(400, '参考图片媒体 ID 格式无效');
+  if (body.source_video_media_id && body.uploaded_video_media_id) throw new HttpError(400, '请只选择一个源视频');
+  const auto = body.mode === 'auto';
+  const project = col<Project>('projects').get(shot.project_id);
+  if (!project) throw new HttpError(404, '项目不存在');
+  const scene = col<StoryScene>('story_scenes').get(shot.story_scene_id);
+  const profile = findProfile(shot.project_id, scene?.script_id);
+  const preferred = body.model_id || (auto ? shot.model_id ?? profile?.video_model_id ?? undefined : undefined);
+  let mode: 't2v' | 'i2v' | 'first_last' | 'v2v' | undefined;
   let model;
   let aligned;
   try {
-    // 模型路由：镜头显式指定 > 项目绑定 > 全局默认
-    model = resolveVideoModelForProject(shot.project_id, body.model_id);
-    aligned = alignDurationToModel(model, body.duration ?? shot.duration);
+    model = resolveVideoModelForProject(shot.project_id, preferred);
+    if (auto && preferred && model.id !== preferred) throw new Error('镜头绑定的视频模型已停用，请重新选择模型并拆镜');
+    const modes = model.video_config?.supported_modes;
+    if (referenceIds.length) {
+      const supportsMultipleImages = modes?.length ? modes.includes('multi_ref') : model.feature_flags?.multi_reference === true;
+      if (!supportsMultipleImages) throw new Error(`模型「${model.display_name}」未启用多参考图能力`);
+      if (referenceIds.length > (videoLimits(model).max_input_images ?? 2)) {
+        throw new Error(`当前模型最多接收 ${videoLimits(model).max_input_images ?? 2} 张参考图`);
+      }
+    }
+    const sourceVideoId = body.uploaded_video_media_id ?? body.source_video_media_id;
+    if (sourceVideoId) {
+      const provider = col('model_providers').get(model.provider_id) as { provider_type?: string } | undefined;
+      const providerSupportsV2V = ['openai_compatible', 'volcengine', 'kling', 'minimax', 'custom'].includes(provider?.provider_type ?? '')
+        || ['openai_video', 'volcengine_seedance', 'kling_video', 'custom_video'].includes(model.api_protocol ?? '');
+      const modelSupportsV2V = modes?.length ? modes.includes('v2v') : model.feature_flags?.video_to_video === true;
+      if (!providerSupportsV2V || !modelSupportsV2V) throw new Error(`模型「${model.display_name}」不支持视频生视频`);
+      if (body.uploaded_video_media_id) {
+        const media = col<MediaAsset>('media_assets').get(sourceVideoId);
+        if (!media || media.media_type !== 'video' || media.workspace_id !== project.workspace_id) {
+          throw new Error('上传的视频必须属于当前项目工作区');
+        }
+      } else {
+        const candidates = shotVideoCandidates(shot.project_id, [shot.id]).get(shot.id) ?? [];
+        const source = await findUsableShotVideo(project.workspace_id, candidates.filter((item) => item.media_id === sourceVideoId));
+        if (!source) throw new Error('源视频不是此镜头的可用视频版本');
+      }
+      mode = 'v2v';
+    } else if (body.mode === 'v2v') {
+      throw new Error('视频生视频需要先选择一个源视频版本');
+    } else if (auto) {
+      const flags = model.feature_flags;
+      const supports = modes?.length ? modes : [
+        ...(flags?.text_to_video !== false ? ['t2v'] : []),
+        ...(flags?.first_frame !== false && flags?.image_to_video !== false ? ['i2v'] : []),
+        ...(flags?.last_frame ? ['first_last_frame'] : []),
+      ];
+      if (shot.first_frame_media_id && shot.last_frame_media_id && supports.includes('first_last_frame')) mode = 'first_last';
+      else if (shot.first_frame_media_id && supports.includes('i2v')) mode = 'i2v';
+      else if (supports.includes('t2v') || supports.includes('multi_ref')) mode = 't2v';
+      else if (supports.includes('i2v')) mode = 'i2v';
+      else if (supports.includes('first_last_frame')) mode = 'first_last';
+      else throw new Error('所选模型需要视频输入，请选择支持文生视频或图生视频的模型');
+    } else if (body.mode !== 'auto') mode = body.mode;
+    for (const mediaId of referenceIds) {
+      const media = col<MediaAsset>('media_assets').get(mediaId);
+      if (!media || media.media_type !== 'image' || media.workspace_id !== project.workspace_id) {
+        throw new Error('参考图片必须属于当前项目工作区');
+      }
+    }
+    aligned = alignDurationToModel(model, body.duration ?? shot.generation_duration_sec ?? shot.duration);
     assertVideoCapability(model, {
       durationSec: aligned.durationSec,
-      needFirstFrame: body.mode === 'i2v' || needLast,
-      needLastFrame: needLast,
+      needFirstFrame: mode === 'i2v' || mode === 'first_last',
+      needLastFrame: mode === 'first_last',
     });
   } catch (err) {
     throw new HttpError(400, (err as Error).message);
@@ -378,23 +590,33 @@ directorRouter.post('/shots/:id/generate_video', h(async (req, res) => {
     queue: 'GPU-VIDEO',
     input: {
       shot_id: shotId,
-      mode: body.mode,
-      prompt: shot.first_frame_prompt,
+      mode,
+      prompt: auto ? undefined : shot.first_frame_prompt,
       motion: body.motion ?? shot.motion_prompt,
       duration: aligned.durationSec,
-      fps: body.fps ?? 12,
+      fps: body.fps ?? (auto ? shot.fps : 12),
       seed: body.seed,
       first_frame_media_id: body.first_frame_media_id,
       last_frame_media_id: body.last_frame_media_id,
       model_id: model.id,
+      auto_frames: auto,
+      image_model_id: auto ? profile?.image_model_id || project?.model_bindings?.image_gen : undefined,
+      modification_prompt: modificationPrompt,
+      reference_image_media_ids: referenceIds,
+      source_video_media_id: body.source_video_media_id,
+      uploaded_video_media_id: body.uploaded_video_media_id,
     },
     project_id: shot.project_id,
+    model_id: model.id,
+    idempotency_key: auto ? `shot-video:${shot.id}` : undefined,
   });
   audit(actorOf(req), 'generate_video', 'shot', shotId, {
-    mode: body.mode ?? 'i2v',
+    mode: mode ?? body.mode ?? 'i2v',
     duration: aligned.durationSec,
     model: model.display_name,
     duration_aligned: aligned.adjusted,
+    modification_prompt: Boolean(modificationPrompt),
+    reference_images: referenceIds.length,
   });
   ok(res, {
     task_id: task.id,
@@ -403,6 +625,22 @@ directorRouter.post('/shots/:id/generate_video', h(async (req, res) => {
     align_reason: aligned.reason,
     model: model.display_name,
   });
+}));
+
+directorRouter.post('/shots/:id/video-selection', h(async (req, res) => {
+  const shot = col<Shot>('shots').get(parseId(req));
+  if (!shot) throw new HttpError(404, '镜头不存在');
+  const project = col<Project>('projects').get(shot.project_id);
+  if (!project) throw new HttpError(404, '项目不存在');
+  const mediaId = req.body.media_id as string | null | undefined;
+  if (mediaId !== null) {
+    const candidates = shotVideoCandidates(project.id, [shot.id]).get(shot.id) ?? [];
+    const video = await findUsableShotVideo(project.workspace_id, candidates.filter((candidate) => candidate.media_id === mediaId));
+    if (!video) throw new HttpError(400, '该视频不是此镜头的可用候选');
+  }
+  const updated = col<Shot>('shots').update(shot.id, { selected_video_media_id: mediaId });
+  if (!updated) throw new HttpError(404, '镜头不存在');
+  ok(res, updated);
 }));
 
 /** 任务结果 → 镜头产出绑定：把完成的生成结果记录到镜头 */

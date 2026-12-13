@@ -45,6 +45,7 @@ interface VideoStatusResponse extends VideoSubmitResponse {
 
 /** 构造提交请求体（纯函数，便于单元测试） */
 export function buildVideoSubmitBody(req: VideoGenerateRequest, model: ModelConfig): Record<string, unknown> {
+  const vcfg = model.video_config;
   const body: Record<string, unknown> = {
     model: model.model_id,
     prompt: req.prompt,
@@ -55,9 +56,27 @@ export function buildVideoSubmitBody(req: VideoGenerateRequest, model: ModelConf
   if (req.seed != null) body.seed = req.seed;
   if (req.negative_prompt) body.negative_prompt = req.negative_prompt;
   if (req.motion) body.motion = req.motion;
-  // 首尾帧引导（部分实现接受 image / last_frame）
-  if (req.first_frame_media_id) body.image = req.first_frame_media_id;
-  if (req.last_frame_media_id) body.last_frame = req.last_frame_media_id;
+  // 图生视频（I2V）：首尾帧引导（支持自定义字段名）
+  const imageField = vcfg?.image_field || 'image';
+  const lastFrameField = vcfg?.last_frame_field || 'last_frame';
+  const videoField = vcfg?.video_field || 'video';
+  if (req.first_frame_media_id) body[imageField] = req.first_frame_media_id;
+  if (req.last_frame_media_id) body[lastFrameField] = req.last_frame_media_id;
+  // 视频生视频（V2V）：源视频参考
+  if (req.source_video_media_id) body[videoField] = req.source_video_media_id;
+  if (req.reference_image_media_ids?.length) {
+    body[vcfg?.reference_images_field || 'reference_images'] = req.reference_image_media_ids;
+  }
+  // 素材组与素材引用（方便 I2V / V2V 绑定已上传素材）
+  const groupId = req.material_group_id || vcfg?.material_api?.default_group_id;
+  if (groupId && vcfg?.material_group_field) {
+    body[vcfg.material_group_field] = groupId;
+  } else if (req.material_group_id) {
+    body.material_group_id = req.material_group_id;
+  }
+  if (req.material_ids?.length) {
+    body[vcfg?.material_ids_field || 'material_ids'] = req.material_ids;
+  }
   return body;
 }
 

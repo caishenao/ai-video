@@ -1,10 +1,14 @@
 /**
- * LLM Provider Adapter —— 统一接口，屏蔽 GPT/Claude/本地模型差异。
+ * LLM Provider Adapter —— 统一接口，屏蔽不同协议差异。
+ * 支持四大真实协议 + 离线 Mock：
+ * - openai_chat：OpenAI Chat Completions (/chat/completions)
+ * - openai_responses：OpenAI Responses API (/responses，支持 responseId / previous_response_id 上下文链)
+ * - anthropic_claude：Anthropic Claude Messages (/messages)
+ * - google_gemini：Google Gemini (:generateContent)
  * - MockLLM：离线规则引擎，保证无外部依赖时全流程可用
- * - OpenAICompatibleLLM：任何 OpenAI 兼容端点（GPT/Claude 网关/vLLM/Ollama）
- * 业务层只依赖 LLMAdapter 接口，不感知具体供应商。
  */
-import type { ModelProvider, SceneObjectType, SceneOperation } from '../../domain/types.js';
+import type { ModelApiProtocol, ModelConfig, ModelProvider, SceneObjectType, SceneOperation } from '../../domain/types.js';
+import { joinEndpointUrl, resolveAuth } from '../models/auth.js';
 
 /** 多模态输入：图片以 data URL 形式随消息一起发送 */
 export interface VisionInput {
@@ -14,15 +18,32 @@ export interface VisionInput {
   caption?: string;
 }
 
+export interface ChatOptions {
+  temperature?: number;
+  maxTokens?: number;
+  /** OpenAI Responses API：传入上次响应 ID 续接上下文 */
+  previousResponseId?: string;
+}
+
+export interface ChatResponseResult {
+  text: string;
+  responseId?: string;
+  protocol?: ModelApiProtocol;
+}
+
 export interface LLMAdapter {
-  readonly kind: 'mock' | 'openai_compatible';
+  readonly kind: 'mock' | 'openai_compatible' | 'openai_responses' | 'anthropic_claude' | 'google_gemini';
   readonly modelId: string;
-  chatText(system: string, user: string, opts?: { temperature?: number; maxTokens?: number }): Promise<string>;
-  chatJSON<T>(system: string, user: string, opts?: { temperature?: number }): Promise<T>;
+  /** 最近一次调用返回的 responseId（仅 openai_responses 协议有值） */
+  lastResponseId?: string;
+  chatText(system: string, user: string, opts?: ChatOptions): Promise<string>;
+  chatJSON<T>(system: string, user: string, opts?: ChatOptions): Promise<T>;
+  /** 带 responseId 返回值的文本调用（用于 Responses API 链式多轮上下文） */
+  chatWithMeta?(system: string, user: string, opts?: ChatOptions): Promise<ChatResponseResult>;
   /** 带图片的对话（视觉理解）。未实现视觉的模型会返回明确的"无法查看图像"说明。 */
-  chatVisionText?(system: string, user: string, images: VisionInput[], opts?: { temperature?: number; maxTokens?: number }): Promise<string>;
+  chatVisionText?(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<string>;
   /** 带图片的 JSON 对话（视觉理解） */
-  chatVisionJSON?<T>(system: string, user: string, images: VisionInput[], opts?: { temperature?: number }): Promise<T>;
+  chatVisionJSON?<T>(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<T>;
 }
 
 interface ProviderCreds {
@@ -30,15 +51,56 @@ interface ProviderCreds {
   apiKey: string | null;
 }
 
-export function createLLMAdapter(provider: ModelProvider, apiKey: string | null, modelId: string): LLMAdapter {
-  if (provider.provider_type === 'openai_compatible') {
-    return new OpenAICompatibleLLM(provider, apiKey, modelId);
+/** 根据模型配置或供应商类型推断 LLM 协议 */
+export function resolveLlmProtocol(provider: ModelProvider, modelConfig?: ModelConfig): ModelApiProtocol {
+  if (modelConfig?.api_protocol) return modelConfig.api_protocol;
+  if (provider.provider_type === 'mock') return 'mock';
+  if (provider.provider_type === 'openai_responses') return 'openai_responses';
+  if (provider.provider_type === 'anthropic') return 'anthropic_claude';
+  if (provider.provider_type === 'gemini') return 'google_gemini';
+  return 'openai_chat';
+}
+
+export function createLLMAdapter(
+  provider: ModelProvider,
+  apiKey: string | null,
+  modelId: string,
+  modelConfig?: ModelConfig,
+): LLMAdapter {
+  if (provider.provider_type === 'mock') {
+    return new MockLLM(modelId);
+  }
+  const protocol = resolveLlmProtocol(provider, modelConfig);
+  if (protocol === 'openai_responses') {
+    return new OpenAIResponsesLLM(provider, apiKey, modelId, modelConfig);
+  }
+  if (protocol === 'anthropic_claude') {
+    return new AnthropicClaudeLLM(provider, apiKey, modelId, modelConfig);
+  }
+  if (protocol === 'google_gemini') {
+    return new GoogleGeminiLLM(provider, apiKey, modelId, modelConfig);
+  }
+  if (
+    provider.provider_type === 'openai_compatible' ||
+    provider.provider_type === 'vllm' ||
+    provider.provider_type === 'ollama' ||
+    provider.provider_type === 'volcengine' ||
+    provider.provider_type === 'custom' ||
+    protocol === 'openai_chat'
+  ) {
+    return new OpenAICompatibleLLM(provider, apiKey, modelId, modelConfig);
   }
   return new MockLLM(modelId);
 }
 
 export function getProviderCreds(p: ModelProvider): ProviderCreds {
   return { provider: p, apiKey: null }; // 凭证由 modelRegistry 解密后传入
+}
+
+function parseDataUrlInline(url: string): { mime: string; base64: string } | null {
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+  if (!m) return null;
+  return { mime: m[1] || 'image/png', base64: m[2] };
 }
 
 // ================= Mock LLM =================
@@ -48,10 +110,17 @@ export class MockLLM implements LLMAdapter {
   constructor(readonly modelId: string) {}
 
   async chatText(system: string, user: string): Promise<string> {
-    return `[MockLLM:${this.modelId}] 已理解需求：${user.slice(0, 120)}。当前为离线 Mock 模型，请在"模型管理"中配置 OpenAI 兼容端点获取真实生成文本。`;
+    return `[MockLLM:${this.modelId}] 已理解需求：${user.slice(0, 120)}。当前为离线 Mock 模型，请在"模型管理"中配置真实 LLM 供应商。`;
   }
 
-  async chatJSON<T>(system: string, user: string, opts?: { temperature?: number }): Promise<T> {
+  async chatWithMeta(system: string, user: string): Promise<ChatResponseResult> {
+    return { text: await this.chatText(system, user) };
+  }
+
+  async chatJSON<T>(system: string, user: string, _opts?: ChatOptions): Promise<T> {
+    if (system.includes('SCREENPLAY_DESCRIPTION_SCHEMA')) return mockScreenplayDraft(user, 'description') as T;
+    if (system.includes('SCREENPLAY_DRAFT_SCHEMA')) return mockScreenplayDraft(user, 'body') as T;
+    if (system.includes('SCREENPLAY_SHOTS_SCHEMA')) return mockScreenplayShots(user) as T;
     // 按任务类别路由到内置结构化生成器
     const s = `${system}\n${user}`;
     if (s.includes('SCENE_OPERATION_SCHEMA')) return mockSceneOperations(user) as unknown as T;
@@ -65,7 +134,7 @@ export class MockLLM implements LLMAdapter {
 
   /** Mock 视觉理解：按素材数量给出可用的占位识别结果（保证离线链路可跑通） */
   async chatVisionText(system: string, user: string, images: VisionInput[]): Promise<string> {
-    return `[MockLLM:${this.modelId}] 已接收 ${images.length} 张图像素材，但当前为离线 Mock 模型，无法真正解析画面内容。请在"模型管理"中配置支持视觉的 OpenAI 兼容模型。`;
+    return `[MockLLM:${this.modelId}] 已接收 ${images.length} 张图像素材，但当前为离线 Mock 模型，无法真正解析画面内容。请在"模型管理"中配置支持视觉的模型。`;
   }
 
   async chatVisionJSON<T>(system: string, user: string, images: VisionInput[]): Promise<T> {
@@ -76,7 +145,7 @@ export class MockLLM implements LLMAdapter {
   }
 }
 
-// ================= OpenAI 兼容 =================
+// ================= 1. OpenAI Chat Completions (/chat/completions) =================
 
 export class OpenAICompatibleLLM implements LLMAdapter {
   readonly kind = 'openai_compatible' as const;
@@ -84,28 +153,33 @@ export class OpenAICompatibleLLM implements LLMAdapter {
     private provider: ModelProvider,
     private apiKey: string | null,
     readonly modelId: string,
+    private modelConfig?: ModelConfig,
   ) {}
 
-  private endpoint(): string {
-    const base = (this.provider.base_url ?? 'https://api.openai.com/v1').replace(/\/$/, '');
-    return `${base}/chat/completions`;
+  private buildRequest(): { url: string; headers: Record<string, string> } {
+    const base = this.provider.base_url || 'https://api.openai.com/v1';
+    const path = this.modelConfig?.llm_config?.endpoint_path || '/chat/completions';
+    const auth = resolveAuth(this.provider, this.apiKey, this.modelConfig?.llm_config?.auth_mode);
+    return {
+      url: joinEndpointUrl(base, path, auth.queryParams),
+      headers: { 'Content-Type': 'application/json', ...auth.headers },
+    };
   }
 
-  async chatText(system: string, user: string, opts?: { temperature?: number; maxTokens?: number }): Promise<string> {
-    const res = await fetch(this.endpoint(), {
+  async chatText(system: string, user: string, opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
+    const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
-      },
+      headers,
       body: JSON.stringify({
         model: this.modelId,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        temperature: opts?.temperature ?? 0.7,
-        max_tokens: opts?.maxTokens ?? 4096,
+        temperature: opts?.temperature ?? cfg?.default_temperature ?? 0.7,
+        max_tokens: opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens ?? 4096,
       }),
     });
     if (!res.ok) {
@@ -116,33 +190,36 @@ export class OpenAICompatibleLLM implements LLMAdapter {
     return json.choices?.[0]?.message?.content ?? '';
   }
 
-  async chatJSON<T>(system: string, user: string, opts?: { temperature?: number }): Promise<T> {
+  async chatWithMeta(system: string, user: string, opts?: ChatOptions): Promise<ChatResponseResult> {
+    return { text: await this.chatText(system, user, opts), protocol: 'openai_chat' };
+  }
+
+  async chatJSON<T>(system: string, user: string, opts?: ChatOptions): Promise<T> {
     const text = await this.chatText(system, user, opts);
     return extractJson<T>(text);
   }
 
   /** 多模态对话：图片以 image_url 内容块随消息发送（OpenAI 兼容视觉模型契约） */
-  async chatVisionText(system: string, user: string, images: VisionInput[], opts?: { temperature?: number; maxTokens?: number }): Promise<string> {
+  async chatVisionText(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
     const content: Array<Record<string, unknown>> = [{ type: 'text', text: user }];
     for (const img of images) {
       // 注意：不要插入空 text block——部分网关会因此丢弃后续的 image_url
       if (img.caption) content.push({ type: 'text', text: img.caption });
       content.push({ type: 'image_url', image_url: { url: img.url } });
     }
-    const res = await fetch(this.endpoint(), {
+    const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
-      },
+      headers,
       body: JSON.stringify({
         model: this.modelId,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content },
         ],
-        temperature: opts?.temperature ?? 0.4,
-        max_tokens: opts?.maxTokens ?? 4096,
+        temperature: opts?.temperature ?? cfg?.default_temperature ?? 0.4,
+        max_tokens: opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens ?? 4096,
       }),
     });
     if (!res.ok) {
@@ -155,7 +232,378 @@ export class OpenAICompatibleLLM implements LLMAdapter {
     return out;
   }
 
-  async chatVisionJSON<T>(system: string, user: string, images: VisionInput[], opts?: { temperature?: number }): Promise<T> {
+  async chatVisionJSON<T>(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<T> {
+    const text = await this.chatVisionText(system, user, images, opts);
+    return extractJson<T>(text);
+  }
+}
+
+// ================= 2. OpenAI Responses API (/responses，支持 responseId) =================
+
+interface OpenAIResponsesPayload {
+  id?: string;
+  output_text?: string;
+  output?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+  }>;
+}
+
+/** 从 OpenAI Responses API 返回中提取纯文本（兼容 output_text 与 output[].content[]） */
+export function extractResponsesText(json: OpenAIResponsesPayload): string {
+  if (typeof json.output_text === 'string' && json.output_text.length > 0) {
+    return json.output_text;
+  }
+  const chunks: string[] = [];
+  for (const item of json.output ?? []) {
+    for (const block of item.content ?? []) {
+      if (typeof block.text === 'string') chunks.push(block.text);
+    }
+  }
+  return chunks.join('');
+}
+
+function isGenericUpstreamError(status: number, body: string): boolean {
+  if (status !== 400) return false;
+  try {
+    const payload = JSON.parse(body) as { error?: { type?: unknown } };
+    return payload.error?.type === 'upstream_error';
+  } catch {
+    return false;
+  }
+}
+
+export class OpenAIResponsesLLM implements LLMAdapter {
+  readonly kind = 'openai_responses' as const;
+  lastResponseId?: string;
+
+  constructor(
+    private provider: ModelProvider,
+    private apiKey: string | null,
+    readonly modelId: string,
+    private modelConfig?: ModelConfig,
+  ) {}
+
+  private buildRequest(): { url: string; headers: Record<string, string> } {
+    const base = this.provider.base_url || 'https://api.openai.com/v1';
+    const path = this.modelConfig?.llm_config?.endpoint_path || '/responses';
+    const auth = resolveAuth(this.provider, this.apiKey, this.modelConfig?.llm_config?.auth_mode);
+    return {
+      url: joinEndpointUrl(base, path, auth.queryParams),
+      headers: { 'Content-Type': 'application/json', ...auth.headers },
+    };
+  }
+
+  private buildBody(system: string, input: unknown, opts?: ChatOptions): Record<string, unknown> {
+    const cfg = this.modelConfig?.llm_config;
+    const body: Record<string, unknown> = {
+      model: this.modelId,
+      input,
+    };
+    if (system) body.instructions = system;
+    const maxTokens = opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens;
+    if (maxTokens) body.max_output_tokens = maxTokens;
+    const temp = opts?.temperature ?? cfg?.default_temperature;
+    if (typeof temp === 'number' && !cfg?.reasoning_effort) body.temperature = temp;
+    if (cfg?.reasoning_effort) body.reasoning = { effort: cfg.reasoning_effort };
+    if (typeof cfg?.store_response === 'boolean') body.store = cfg.store_response;
+    const prevId = opts?.previousResponseId ?? (cfg?.use_response_id ? this.lastResponseId : undefined);
+    if (prevId) body.previous_response_id = prevId;
+    return body;
+  }
+
+  private createChatFallback(): OpenAICompatibleLLM {
+    const modelConfig = this.modelConfig
+      ? {
+          ...this.modelConfig,
+          api_protocol: 'openai_chat' as const,
+          llm_config: {
+            ...this.modelConfig.llm_config,
+            endpoint_path: '/chat/completions',
+            use_response_id: false,
+            store_response: false,
+            reasoning_effort: undefined,
+          },
+        }
+      : undefined;
+    return new OpenAICompatibleLLM(this.provider, this.apiKey, this.modelId, modelConfig);
+  }
+
+  private async runChatFallback(call: (adapter: OpenAICompatibleLLM) => Promise<string>, responseBody: string): Promise<string> {
+    console.warn(`[llm] Responses API returned upstream_error for ${this.modelId}, retrying with Chat Completions`);
+    try {
+      return await call(this.createChatFallback());
+    } catch (error) {
+      throw new Error(
+        `OpenAI Responses 调用失败 HTTP 400: ${responseBody.slice(0, 300)}；` +
+        `Chat Completions 兼容回退失败: ${(error as Error).message.slice(0, 300)}`,
+      );
+    }
+  }
+
+  async chatWithMeta(system: string, user: string, opts?: ChatOptions): Promise<ChatResponseResult> {
+    const { url, headers } = this.buildRequest();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(this.buildBody(system, user, opts)),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      if (this.provider.provider_type === 'openai_compatible' && isGenericUpstreamError(res.status, body)) {
+        this.lastResponseId = undefined;
+        const text = await this.runChatFallback(
+          (adapter) => adapter.chatText(system, user, opts),
+          body,
+        );
+        return { text, protocol: 'openai_chat' };
+      }
+      throw new Error(`OpenAI Responses 调用失败 HTTP ${res.status}: ${body.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as OpenAIResponsesPayload;
+    if (json.id) this.lastResponseId = json.id;
+    return { text: extractResponsesText(json), responseId: json.id, protocol: 'openai_responses' };
+  }
+
+  async chatText(system: string, user: string, opts?: ChatOptions): Promise<string> {
+    const r = await this.chatWithMeta(system, user, opts);
+    return r.text;
+  }
+
+  async chatJSON<T>(system: string, user: string, opts?: ChatOptions): Promise<T> {
+    const text = await this.chatText(system, user, opts);
+    return extractJson<T>(text);
+  }
+
+  async chatVisionText(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const content: Array<Record<string, unknown>> = [{ type: 'input_text', text: user }];
+    for (const img of images) {
+      if (img.caption) content.push({ type: 'input_text', text: img.caption });
+      content.push({ type: 'input_image', image_url: img.url });
+    }
+    const input = [{ role: 'user', content }];
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(this.buildBody(system, input, opts)),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      if (this.provider.provider_type === 'openai_compatible' && isGenericUpstreamError(res.status, body)) {
+        this.lastResponseId = undefined;
+        const text = await this.runChatFallback(
+          (adapter) => adapter.chatVisionText(system, user, images, opts),
+          body,
+        );
+        return text;
+      }
+      throw new Error(`Responses 视觉调用失败 HTTP ${res.status}: ${body.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as OpenAIResponsesPayload;
+    if (json.id) this.lastResponseId = json.id;
+    return extractResponsesText(json);
+  }
+
+  async chatVisionJSON<T>(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<T> {
+    const text = await this.chatVisionText(system, user, images, opts);
+    return extractJson<T>(text);
+  }
+}
+
+// ================= 3. Anthropic Claude Messages (/messages) =================
+
+export class AnthropicClaudeLLM implements LLMAdapter {
+  readonly kind = 'anthropic_claude' as const;
+  constructor(
+    private provider: ModelProvider,
+    private apiKey: string | null,
+    readonly modelId: string,
+    private modelConfig?: ModelConfig,
+  ) {}
+
+  private buildRequest(): { url: string; headers: Record<string, string> } {
+    const base = this.provider.base_url || 'https://api.anthropic.com/v1';
+    const path = this.modelConfig?.llm_config?.endpoint_path || '/messages';
+    const authMode = this.modelConfig?.llm_config?.auth_mode && this.modelConfig.llm_config.auth_mode !== 'inherit'
+      ? this.modelConfig.llm_config.auth_mode
+      : (this.provider.auth_config?.mode ?? 'x-api-key');
+    const auth = resolveAuth(this.provider, this.apiKey, authMode);
+    return {
+      url: joinEndpointUrl(base, path, auth.queryParams),
+      headers: {
+        'Content-Type': 'application/json',
+        'anthropic-version': this.modelConfig?.llm_config?.anthropic_version || '2023-06-01',
+        ...auth.headers,
+      },
+    };
+  }
+
+  async chatText(system: string, user: string, opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
+    const body: Record<string, unknown> = {
+      model: this.modelId,
+      max_tokens: opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens ?? 4096,
+      messages: [{ role: 'user', content: user }],
+    };
+    if (system) body.system = system;
+    const temp = opts?.temperature ?? cfg?.default_temperature;
+    if (typeof temp === 'number') body.temperature = temp;
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Claude 调用失败 HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+    return (json.content ?? []).filter((c) => c.type === 'text' || typeof c.text === 'string').map((c) => c.text ?? '').join('');
+  }
+
+  async chatWithMeta(system: string, user: string, opts?: ChatOptions): Promise<ChatResponseResult> {
+    return { text: await this.chatText(system, user, opts) };
+  }
+
+  async chatJSON<T>(system: string, user: string, opts?: ChatOptions): Promise<T> {
+    const text = await this.chatText(system, user, opts);
+    return extractJson<T>(text);
+  }
+
+  async chatVisionText(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
+    const blocks: Array<Record<string, unknown>> = [];
+    for (const img of images) {
+      const inline = parseDataUrlInline(img.url);
+      if (inline) {
+        blocks.push({ type: 'image', source: { type: 'base64', media_type: inline.mime, data: inline.base64 } });
+      } else {
+        blocks.push({ type: 'image', source: { type: 'url', url: img.url } });
+      }
+      if (img.caption) blocks.push({ type: 'text', text: img.caption });
+    }
+    blocks.push({ type: 'text', text: user });
+
+    const body: Record<string, unknown> = {
+      model: this.modelId,
+      max_tokens: opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens ?? 4096,
+      messages: [{ role: 'user', content: blocks }],
+    };
+    if (system) body.system = system;
+    const temp = opts?.temperature ?? cfg?.default_temperature;
+    if (typeof temp === 'number') body.temperature = temp;
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Claude 视觉调用失败 HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+    return (json.content ?? []).filter((c) => c.type === 'text' || typeof c.text === 'string').map((c) => c.text ?? '').join('');
+  }
+
+  async chatVisionJSON<T>(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<T> {
+    const text = await this.chatVisionText(system, user, images, opts);
+    return extractJson<T>(text);
+  }
+}
+
+// ================= 4. Google Gemini (:generateContent) =================
+
+export class GoogleGeminiLLM implements LLMAdapter {
+  readonly kind = 'google_gemini' as const;
+  constructor(
+    private provider: ModelProvider,
+    private apiKey: string | null,
+    readonly modelId: string,
+    private modelConfig?: ModelConfig,
+  ) {}
+
+  private buildRequest(): { url: string; headers: Record<string, string> } {
+    const base = this.provider.base_url || 'https://generativelanguage.googleapis.com/v1beta';
+    const rawPath = this.modelConfig?.llm_config?.endpoint_path || '/models/{model}:generateContent';
+    const path = rawPath.replace('{model}', encodeURIComponent(this.modelId));
+    const authMode = this.modelConfig?.llm_config?.auth_mode && this.modelConfig.llm_config.auth_mode !== 'inherit'
+      ? this.modelConfig.llm_config.auth_mode
+      : (this.provider.auth_config?.mode ?? 'x-goog-api-key');
+    const auth = resolveAuth(this.provider, this.apiKey, authMode);
+    return {
+      url: joinEndpointUrl(base, path, auth.queryParams),
+      headers: { 'Content-Type': 'application/json', ...auth.headers },
+    };
+  }
+
+  private extractText(json: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }): string {
+    const parts = json.candidates?.[0]?.content?.parts ?? [];
+    return parts.map((p) => p.text ?? '').join('');
+  }
+
+  async chatText(system: string, user: string, opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
+    const generationConfig: Record<string, unknown> = {};
+    const temp = opts?.temperature ?? cfg?.default_temperature;
+    if (typeof temp === 'number') generationConfig.temperature = temp;
+    const maxTokens = opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens;
+    if (maxTokens) generationConfig.maxOutputTokens = maxTokens;
+
+    const body: Record<string, unknown> = {
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+    };
+    if (system) body.systemInstruction = { parts: [{ text: system }] };
+    if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
+
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Gemini 调用失败 HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+    return this.extractText(json);
+  }
+
+  async chatWithMeta(system: string, user: string, opts?: ChatOptions): Promise<ChatResponseResult> {
+    return { text: await this.chatText(system, user, opts) };
+  }
+
+  async chatJSON<T>(system: string, user: string, opts?: ChatOptions): Promise<T> {
+    const text = await this.chatText(system, user, opts);
+    return extractJson<T>(text);
+  }
+
+  async chatVisionText(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<string> {
+    const { url, headers } = this.buildRequest();
+    const cfg = this.modelConfig?.llm_config;
+    const parts: Array<Record<string, unknown>> = [{ text: user }];
+    for (const img of images) {
+      if (img.caption) parts.push({ text: img.caption });
+      const inline = parseDataUrlInline(img.url);
+      if (inline) {
+        parts.push({ inlineData: { mimeType: inline.mime, data: inline.base64 } });
+      } else {
+        parts.push({ fileData: { mimeType: 'image/png', fileUri: img.url } });
+      }
+    }
+    const generationConfig: Record<string, unknown> = {};
+    const temp = opts?.temperature ?? cfg?.default_temperature;
+    if (typeof temp === 'number') generationConfig.temperature = temp;
+    const maxTokens = opts?.maxTokens ?? cfg?.default_max_tokens ?? this.modelConfig?.limits?.max_tokens;
+    if (maxTokens) generationConfig.maxOutputTokens = maxTokens;
+
+    const body: Record<string, unknown> = {
+      contents: [{ role: 'user', parts }],
+    };
+    if (system) body.systemInstruction = { parts: [{ text: system }] };
+    if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
+
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Gemini 视觉调用失败 HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+    return this.extractText(json);
+  }
+
+  async chatVisionJSON<T>(system: string, user: string, images: VisionInput[], opts?: ChatOptions): Promise<T> {
     const text = await this.chatVisionText(system, user, images, opts);
     return extractJson<T>(text);
   }
@@ -299,6 +747,56 @@ interface MockScriptShape {
     outline: string;
     story_scenes: Array<{ index: number; title: string; environment: string; time_of_day: string; summary: string }>;
   }>;
+}
+
+function mockScreenplayDraft(user: string, target: 'description' | 'body') {
+  const { title, description, brief, content_text: source } = JSON.parse(user) as {
+    title: string; description: string; brief: string; content_text: string;
+  };
+  if (target === 'description') {
+    const premise = (source || description || brief || title)
+      .replace(/@「(?:角色|场景)·([^」]+)」/g, '$1').replace(/^#+\s+/gm, '').replace(/\s+/g, ' ');
+    return { description: `故事围绕${premise.slice(0, 120)}展开，主角在接连发生的变化中作出决定。` };
+  }
+  return {
+    content_text: source || [
+      '## 第一场 · 室内 · 夜',
+      brief || description || (title ? `故事从「${title}」开始。` : '主角在房间里整理桌面的资料。'),
+      '主角把笔记翻到最后一页，停顿片刻，拿起桌上的钥匙。',
+      '**主角**：出发吧。',
+    ].join('\n\n'),
+  };
+}
+
+function mockScreenplayShots(user: string) {
+  const limits = /每镜 ([\d.]+)–([\d.]+) 秒/.exec(user);
+  const duration = Math.min(Number(limits?.[2] ?? 4), Math.max(Number(limits?.[1] ?? 1), 3));
+  const source = (user.split('\n正文：\n')[1] ?? '').split('\n请重新生成完整 JSON')[0].trim();
+  const library = JSON.parse(/项目资产及正文 @ 引用：(.+)/.exec(user)?.[1] ?? '{}') as {
+    characters?: Array<{ id: string; name: string }>;
+    scenes?: Array<{ id: string; name: string }>;
+    references?: Array<{ label: string; id: string; kind: string }>;
+  };
+  const location = library.scenes?.find((scene) => library.references?.some((ref) => ref.kind === 'scene' && ref.id === scene.id))
+    ?? library.scenes?.find((scene) => source.includes(scene.name));
+  const paragraphs = source.split(/\n+/).filter((line) => !!line.trim());
+  const step = Math.max(1, Math.ceil(paragraphs.length / 8));
+  const beats = paragraphs.filter((_, index) => index % step === 0).map((_, index) => paragraphs.slice(index * step, (index + 1) * step).join('\n'));
+  return { scenes: [{
+    title: location?.name || paragraphs[0]?.slice(0, 20) || '场次',
+    scene_id: location?.id, environment: location?.name || '剧本描述的地点', summary: source,
+    shots: beats.map((beat, index) => {
+      const characters = (library.characters ?? []).filter((character) => beat.includes(character.name)
+        || library.references?.some((ref) => ref.kind === 'character' && ref.id === character.id && beat.includes(`@「${ref.label}」`)));
+      return {
+        title: `镜头 ${index + 1}`, duration,
+        character_ids: characters.map((item) => item.id), character_names: characters.map((item) => item.name),
+        subject_action: beat, camera_position: index === 0 ? '位于场景入口一侧' : '位于主动作侧前方',
+        camera_angle: '平拍', shot_size: index === 0 ? '全景' : '中景', camera_move: index === 0 ? '固定' : '缓推',
+        first_frame_prompt: beat, last_frame_prompt: `动作结束：${beat}`, motion_prompt: beat,
+      };
+    }),
+  }] };
 }
 
 function mockScriptGeneration(user: string): MockScriptShape {

@@ -9,7 +9,7 @@
 import { col } from '../../core/store.js';
 import { newId, nowIso } from '../../core/ids.js';
 import { submitTask } from '../tasks/taskEngine.js';
-import { routeModelForProject } from '../models/registry.js';
+import { getModel, routeModelForProject } from '../models/registry.js';
 import type {
   Character, CharacterAction, CharacterExpression, CharacterView, CharacterViewType, Id,
 } from '../../domain/types.js';
@@ -165,18 +165,22 @@ export function characterKit(characterId: Id) {
  */
 export function scheduleViewCompletion(
   characterId: Id,
-  opts?: { viewTypes?: CharacterViewType[]; promptSuffix?: string; anchorMediaId?: Id },
+  opts?: { viewTypes?: CharacterViewType[]; promptSuffix?: string; anchorMediaId?: Id; modelId?: Id },
 ): Array<{ task_id: Id; view_id: Id; view_type: CharacterViewType }> {
   const character = col<Character>('characters').get(characterId);
   if (!character) return [];
-  // 锚点：显式指定 > 正面头像 > 任意已就绪视角
+  // 锚点：显式指定 > 主参考图 > 正面头像 > 任意已就绪视角
   const anchor =
     opts?.anchorMediaId
+    ?? primaryView(characterId)?.media_id
     ?? readyViews(characterId).find((v) => v.view_type === 'front_portrait')?.media_id
     ?? readyViews(characterId)[0]?.media_id;
   if (!anchor) return [];
 
-  const model = routeModelForProject('image_gen', character.project_id ?? null);
+  const explicitModel = opts?.modelId ? getModel(opts.modelId) : undefined;
+  const model = (explicitModel && explicitModel.enabled && (explicitModel.capability === 'image_gen' || explicitModel.capability === 'image_edit'))
+    ? explicitModel
+    : routeModelForProject('image_gen', character.project_id ?? null);
   if (!model) return [];
 
   const existing = listViews(characterId);
@@ -189,6 +193,7 @@ export function scheduleViewCompletion(
   const submitted: Array<{ task_id: Id; view_id: Id; view_type: CharacterViewType }> = [];
   for (const viewType of targets) {
     if (have.has(viewType)) continue;
+    const prompt = viewPromptOf(viewType, identity, opts?.promptSuffix);
     // 占位记录：先建记录（生成中），任务完成后回填媒体
     const view = col<CharacterView>('character_views').insert({
       id: newId('cview'),
@@ -198,6 +203,7 @@ export function scheduleViewCompletion(
       view_type: viewType,
       media_id: null,
       label: VIEW_TYPES.find((t) => t.key === viewType)?.label,
+      note: prompt,
       source: 'ai_generated',
       model_id: model.id,
       status: 'generating',
@@ -210,7 +216,7 @@ export function scheduleViewCompletion(
         view_id: view.id,
         view_type: viewType,
         label: VIEW_TYPES.find((t) => t.key === viewType)?.label,
-        prompt: viewPromptOf(viewType, identity, opts?.promptSuffix),
+        prompt,
         model_id: model.id,
         reference_media_ids: [anchor],
       },

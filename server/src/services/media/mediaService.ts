@@ -357,24 +357,40 @@ export async function stylizeVideo(
 export async function renderTimeline(
   clips: Array<{ storageUri: string; sourceIn: number; sourceOut: number; volume?: number }>,
   outPath: string,
-  opts: { srtPath?: string; burnSubtitle?: boolean } = {},
+  opts: { srtPath?: string; burnSubtitle?: boolean; videoFormat?: { width: number; height: number; fps: number } } = {},
 ): Promise<void> {
   if (clips.length === 0) throw new Error('时间线没有任何片段');
   const segFiles: string[] = [];
   const listFile = path.join(TMP_DIR, `concat_${crypto.randomUUID()}.txt`);
+  const format = opts.videoFormat;
+  if (format && (!Number.isInteger(format.width) || format.width <= 0 || !Number.isInteger(format.height) || format.height <= 0
+    || format.width % 2 || format.height % 2 || !Number.isFinite(format.fps) || format.fps <= 0)) {
+    throw new Error('导出尺寸需要为正偶数，帧率需要大于 0');
+  }
+  const videoFilter = format
+    ? `scale=${format.width}:${format.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${format.width}:${format.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${format.fps}`
+    : undefined;
   try {
     for (let i = 0; i < clips.length; i++) {
       const c = clips[i];
       const segPath = path.join(TMP_DIR, `seg_${crypto.randomUUID()}_${i}.mp4`);
+      segFiles.push(segPath);
       const dur = Math.max(0.1, c.sourceOut - c.sourceIn);
       await withMediaFile(c.storageUri, async (mediaPath) => {
-        const args = ['-y', '-ss', c.sourceIn.toFixed(3), '-i', mediaPath, '-t', dur.toFixed(3)];
-        if (c.volume != null) args.push('-af', `volume=${c.volume}`);
+        const args = ['-y', '-ss', c.sourceIn.toFixed(3), '-i', mediaPath];
+        const audioFilters = c.volume == null ? [] : [`volume=${c.volume}`];
+        if (videoFilter) {
+          const { hasAudio } = await probeVideo(mediaPath);
+          if (!hasAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+          args.push('-map', '0:v:0', '-map', hasAudio ? '0:a:0' : '1:a:0', '-vf', videoFilter);
+          audioFilters.push('apad');
+        }
+        args.push('-t', dur.toFixed(3));
+        if (audioFilters.length) args.push('-af', audioFilters.join(','));
         args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-c:a', 'aac', '-ar', '48000', '-ac', '2', segPath);
         const r = await run('ffmpeg', args, 600000);
         if (r.code !== 0) throw new Error(`片段 ${i} 处理失败: ${r.stderr.slice(-300)}`);
       });
-      segFiles.push(segPath);
     }
     fs.writeFileSync(listFile, segFiles.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'), 'utf-8');
     const args = ['-y', '-f', 'concat', '-safe', '0', '-i', listFile];

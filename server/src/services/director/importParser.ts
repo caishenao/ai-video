@@ -116,7 +116,7 @@ export async function importScript(opts: ImportOptions): Promise<ImportResult> {
   }
   if (buf) groups.push(buf);
 
-  const { adapter, model } = await resolveLLM(opts.textModelId ?? undefined);
+  const { adapter, model } = await resolveLLM(opts.textModelId ?? undefined, opts.projectId);
   const collected: Array<Record<string, unknown>> = [];
 
   for (let gi = 0; gi < groups.length; gi++) {

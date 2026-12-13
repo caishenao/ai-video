@@ -1,604 +1,487 @@
 <script setup lang="ts">
-/**
- * 白模编辑器（Three.js）
- * - Scene Graph JSON 为数据源（选择/变换 Gizmo/撤销重做/版本）
- * - 自然语言修改：LLM -> 结构化 Operation JSON -> 预览 -> 确认 -> 新版本
- * - 机位 + 视图渲染（Clay 结构图 + AI 风格化，SceneVersion/Camera 回链）
- */
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { api } from '@/api/client';
-import type { CameraPreset, SceneObject, SceneVersion } from '@/api/types';
+import { Aim, Back, Delete, Document } from '@element-plus/icons-vue';
+import { api, mediaUrl, type ListResult } from '@/api/client';
+import type { CameraPreset, GenerationTask, MediaAsset, ModelConfig, ModelProvider, SceneGraph, SceneObject, SceneVersion } from '@/api/types';
 import MediaLightbox from '@/components/MediaLightbox.vue';
+import SceneGenerationChat from '@/components/scenes/SceneGenerationChat.vue';
+import SceneViewport from '@/components/scenes/SceneViewport.vue';
+import { sceneSource } from '@/components/scenes/sceneThree';
 
-const props = defineProps<{ sceneId: string }>();
-
-const container = ref<HTMLDivElement>();
-const objects = ref<SceneObject[]>([]);
-const cameras = ref<CameraPreset[]>([]);
-const versionInfo = ref<{ version: number; id: string; change_note?: string } | null>(null);
-const versions = ref<SceneVersion[]>([]);
-const selectedId = ref<string | null>(null);
-const gizmoMode = ref<'translate' | 'rotate' | 'scale'>('translate');
-const undoStack = ref<string[]>([]);
-const redoStack = ref<string[]>([]);
-const dirty = ref(false);
-const saving = ref(false);
-
-const addType = ref('furniture');
-const ADD_TYPES = [
-  { value: 'wall', label: '墙体', color: '#c4c9d0', size: [3, 2.8, 0.2] },
-  { value: 'door', label: '门', color: '#8a7256', size: [1, 2.1, 0.12] },
-  { value: 'window', label: '窗户', color: '#a8c8d8', size: [1.4, 1.2, 0.12] },
-  { value: 'furniture', label: '家具', color: '#c2a878', size: [1, 0.75, 0.9] },
-  { value: 'prop', label: '道具', color: '#d8b4b4', size: [0.6, 0.6, 0.6] },
-  { value: 'light', label: '灯光', color: '#f0e0a0', size: [0.3, 1.6, 0.3] },
-  { value: 'building', label: '建筑', color: '#b0b4bc', size: [6, 8, 6] },
-  { value: 'stair', label: '楼梯', color: '#a09080', size: [1.2, 1.5, 2.4] },
-];
-
-// 自然语言编辑状态
-const nlVisible = ref(false);
-const nlInstruction = ref('');
-const nlLoading = ref(false);
-const nlResult = ref<null | { operations: Array<Record<string, unknown>>; changes: Array<{ op: string; summary: string }>; errors: string[]; note?: string }>(null);
-
-// 渲染视图状态
-const camDialog = ref(false);
-const renderLoading = ref(false);
-const renderImages = ref<Array<{ url: string; label: string }>>([]);
-const zoomImage = ref<string>('');
-const mediaMap = ref<Record<string, { storage_uri: string; media_type: string }>>({});
-
-// three 实例
-let renderer: THREE.WebGLRenderer | null = null;
-let scene: THREE.Scene | null = null;
-let cam: THREE.PerspectiveCamera | null = null;
-let controls: OrbitControls | null = null;
-let gizmo: TransformControls | null = null;
-let helper: THREE.Object3D | null = null;
-let grid: THREE.GridHelper | null = null;
-const meshMap = new Map<string, THREE.Object3D>();
-let resizeObserver: ResizeObserver | null = null;
-
-// ---------- 数据 ----------
-
-const selected = computed(() => objects.value.find((o) => o.id === selectedId.value) ?? null);
-
-function graphOf(): SceneGraphLike {
-  return { unit: 'meter', objects: objects.value, cameras: cameras.value };
+const props = defineProps<{ sceneId: string; sceneName: string; preferredModelId?: string; initialInstruction?: string }>();
+const emit = defineEmits<{ back: [] }>();
+const viewport = ref<InstanceType<typeof SceneViewport>>();
+const chat = ref<InstanceType<typeof SceneGenerationChat>>();
+interface SceneViewCapture {
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  camera: CameraPreset;
 }
 
-type SceneGraphLike = { unit: 'meter'; objects: SceneObject[]; cameras: CameraPreset[] };
+function emptyGraph(): SceneGraph {
+  return { unit: 'meter', objects: [], cameras: [{ id: 'overview', name: '全景机位', position: [8, 6, 10], target: [0, 1, 0], fov: 55 }] };
+}
+
+const graph = shallowRef<SceneGraph>(emptyGraph());
+const savedGraph = shallowRef<SceneGraph>(graph.value);
+const selectedId = ref<string | null>(null);
+const selected = computed(() => graph.value.objects.find((object) => object.id === selectedId.value));
+const versions = shallowRef<SceneVersion[]>([]);
+const versionId = ref('');
+const currentVersion = computed(() => versions.value.find((v) => v.id === versionId.value));
+const dirty = computed(() => savedGraph.value !== graph.value);
+const loading = ref(true);
+const loadError = ref('');
+const saving = ref(false);
+const generating = ref(false);
+const generatingEffectReference = ref(false);
+const locked = computed(() => loading.value || !!loadError.value || saving.value || generating.value || generatingEffectReference.value);
+
+const models = shallowRef<ModelConfig[]>([]);
+const modelId = ref('');
+const loadingModels = ref(true);
+const modelLoadError = ref('');
+const generationStatus = ref('');
+const generationError = ref('');
+const messages = shallowRef<Array<
+  { role: 'user'; content: string } | { role: 'assistant'; content: string; model: string; code: string }
+>>([]);
+const draftNotes = new WeakMap<SceneGraph, string>();
+const code = ref('');
+const codeOpen = ref(false);
+
+const effectReferenceOpen = ref(false);
+const capturedView = shallowRef<SceneViewCapture>();
+const effectReferencePrompt = ref('');
+const effectReferenceStatus = ref('');
+const effectReferences = shallowRef<Array<{ id: string; url: string; filename: string; cameraName: string; prompt: string }>>([]);
+const zoomImage = ref('');
+let disposed = false;
+
+function useVersion(version?: SceneVersion) {
+  graph.value = version?.scene_graph_json ?? emptyGraph();
+  savedGraph.value = graph.value;
+  versionId.value = version?.id ?? '';
+  selectedId.value = null;
+}
+
+async function frameScene() {
+  await nextTick();
+  viewport.value?.frameScene();
+}
 
 async function loadScene() {
-  const res = await api.get<{ scene: { name: string }; versions: SceneVersion[]; active_version: SceneVersion }>(
-    `/scenes/${props.sceneId}`,
-  );
-  versions.value = res.versions ?? [];
-  const active = res.active_version ?? versions.value.at(-1);
-  if (!active) return;
-  versionInfo.value = { version: active.version, id: active.id, change_note: active.change_note };
-  const graph = active.scene_graph_json;
-  objects.value = graph?.objects ?? [];
-  cameras.value = graph?.cameras ?? [];
-  undoStack.value = [];
-  redoStack.value = [];
-  dirty.value = false;
-  await nextTick();
-  rebuildScene();
+  loading.value = true;
+  loadError.value = '';
+  try {
+    const data = await api.get<{ versions: SceneVersion[]; active_version?: SceneVersion }>(`/scenes/${props.sceneId}`);
+    versions.value = data.versions;
+    useVersion(data.active_version ?? data.versions.at(-1));
+    await Promise.all([frameScene(), loadEffectReferences()]);
+  } catch (error) {
+    loadError.value = (error as Error).message;
+  } finally {
+    loading.value = false;
+  }
 }
 
-// ---------- Three.js 渲染 ----------
-
-function initThree() {
-  if (!container.value) return;
-  renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
-  renderer.setSize(container.value.clientWidth || 800, container.value.clientHeight || 500);
-  container.value.appendChild(renderer.domElement);
-
-  scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x12151c);
-  scene.add(new THREE.AmbientLight(0xffffff, 0.55));
-  const dir = new THREE.DirectionalLight(0xffffff, 0.85);
-  dir.position.set(6, 10, 8);
-  scene.add(dir);
-
-  cam = new THREE.PerspectiveCamera(55, 4 / 3, 0.1, 500);
-  cam.position.set(8, 7, 10);
-
-  controls = new OrbitControls(cam, renderer.domElement);
-  controls.enableDamping = true;
-  controls.target.set(0, 1, 0);
-
-  grid = new THREE.GridHelper(40, 40, 0x3a4351, 0x232833);
-  scene.add(grid);
-
-  helper = new THREE.Object3D();
-  scene.add(helper);
-
-  gizmo = new TransformControls(cam, renderer.domElement);
-  gizmo.addEventListener('dragging-changed', (e) => {
-    const ctrl = controls;
-    if (ctrl) ctrl.enabled = !(e as unknown as { value: boolean }).value;
-  });
-  gizmo.addEventListener('objectChange', () => {
-    const obj = gizmo?.object;
-    if (!obj || !selected.value) return;
-    const id = obj.userData['sceneId'] as string;
-    const target = objects.value.find((o) => o.id === id);
-    if (!target) return;
-    target.position = [obj.position.x, obj.position.y, obj.position.z];
-    target.rotation = [obj.rotation.x, obj.rotation.y, obj.rotation.z];
-    if (gizmo?.mode === 'scale') {
-      const s = obj.scale;
-      target.size = [Math.abs(s.x), Math.abs(s.y), Math.abs(s.z)];
+async function loadEffectReferences() {
+  const selectedVersionId = versionId.value;
+  const version = versions.value.find((item) => item.id === selectedVersionId);
+  if (!version) {
+    effectReferences.value = [];
+    return;
+  }
+  const mediaIds = version.reference_media_ids ?? [];
+  const mediaItems = await Promise.all(mediaIds.map(async (id) => {
+    try {
+      return await api.get<MediaAsset>(`/media/${id}`);
+    } catch {
+      return undefined;
     }
-    dirty.value = true;
-  });
-  const gizmoHelper = (gizmo as unknown as { getHelper?: () => THREE.Object3D }).getHelper?.();
-  if (gizmoHelper) helper.add(gizmoHelper);
-  helper.visible = false;
-
-  resizeObserver = new ResizeObserver(() => resize());
-  resizeObserver.observe(container.value);
-  animate();
+  }));
+  if (versionId.value !== selectedVersionId) return;
+  effectReferences.value = mediaItems
+    .filter((media): media is MediaAsset => media?.provenance?.params?.['role'] === 'scene_effect_reference')
+    .map((media) => ({
+      id: media.id,
+      url: mediaUrl(media.storage_uri) ?? '',
+      filename: media.filename,
+      cameraName: graph.value.cameras.find((camera) => camera.id === media.provenance?.camera_id)?.name ?? '当前视角',
+      prompt: media.provenance?.prompt ?? '',
+    }));
 }
 
-function resize() {
-  if (!renderer || !cam || !container.value) return;
-  const w = container.value.clientWidth || 800;
-  const h = container.value.clientHeight || 500;
-  renderer.setSize(w, h);
-  cam.aspect = w / h;
-  cam.updateProjectionMatrix();
-}
-
-function animate() {
-  requestAnimationFrame(animate);
-  controls?.update();
-  renderer?.render(scene as THREE.Scene, cam as THREE.Camera);
-}
-
-/** 依据 Scene Graph 重建三维视图 */
-function rebuildScene() {
-  if (!scene) return;
-  for (const [, obj] of meshMap) {
-    scene.remove(obj);
-  }
-  meshMap.clear();
-  for (const o of objects.value) {
-    const mesh = buildMesh(o);
-    mesh.userData['sceneId'] = o.id;
-    scene.add(mesh);
-    meshMap.set(o.id, mesh);
-  }
-  highlightSelected();
-}
-
-function buildMesh(o: SceneObject): THREE.Object3D {
-  const color = new THREE.Color(o.material?.color ?? '#b0b4bc');
-  let obj: THREE.Object3D;
-  if (o.object_type === 'light') {
-    obj = new THREE.PointLight(color.getHex(), 1.2, 12);
-    obj.add(new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 12), new THREE.MeshBasicMaterial({ color })));
-  } else if (o.object_type === 'camera') {
-    obj = new THREE.Object3D();
-    obj.add(new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.5, 12), new THREE.MeshBasicMaterial({ color: 0x8098b8 })));
-  } else {
-    const geo = new THREE.BoxGeometry(Math.max(0.05, o.size[0]), Math.max(0.05, o.size[1]), Math.max(0.05, o.size[2]));
-    const mat = new THREE.MeshStandardMaterial({
-      color,
-      roughness: o.material?.roughness ?? 0.8,
-      metalness: o.material?.metalness ?? 0.05,
-      transparent: (o.material?.opacity ?? 1) < 1,
-      opacity: o.material?.opacity ?? 1,
-    });
-    obj = new THREE.Mesh(geo, mat);
-  }
-  obj.position.set(o.position[0], o.position[1], o.position[2]);
-  obj.rotation.set(o.rotation[0], o.rotation[1], o.rotation[2]);
-  return obj;
-}
-
-function highlightSelected() {
-  for (const [id, obj] of meshMap) {
-    const mesh = obj as THREE.Mesh;
-    if (!mesh.material || !('color' in mesh.material)) continue;
-    const o = objects.value.find((x) => x.id === id);
-    if (!o) continue;
-    const base = new THREE.Color(o.material?.color ?? '#b0b4bc');
-    (mesh.material as THREE.MeshStandardMaterial).color.copy(id === selectedId.value ? base.clone().offsetHSL(0, 0.1, 0.18) : base);
-    (mesh.material as THREE.MeshStandardMaterial).emissive?.setHex(id === selectedId.value ? 0x1b2c4d : 0x000000);
-  }
-  // Gizmo 绑定
-  const target = selectedId.value ? meshMap.get(selectedId.value) : undefined;
-  if (gizmo && helper) {
-    if (target) {
-      gizmo.attach(target);
-      helper.visible = true;
-      gizmo.setMode(gizmoMode.value);
-    } else {
-      gizmo.detach();
-      helper.visible = false;
-    }
+async function loadModels() {
+  loadingModels.value = true;
+  modelLoadError.value = '';
+  try {
+    const [modelsResult, providersResult] = await Promise.all([
+      api.get<ListResult<ModelConfig>>('/models?page_size=500'),
+      api.get<ListResult<ModelProvider>>('/models/providers'),
+    ]);
+    const providers = new Map(providersResult.items.filter((p) => p.enabled).map((p) => [p.id, p]));
+    models.value = modelsResult.items.filter((m) => m.enabled && (m.capability === 'text' || m.capability === 'vision') && providers.has(m.provider_id));
+    const real = models.value.filter((m) => providers.get(m.provider_id)?.provider_type !== 'mock');
+    const candidate = models.value.find((m) => m.id === modelId.value)
+      ?? models.value.find((m) => m.id === props.preferredModelId)
+      ?? real.find((m) => m.is_default) ?? real[0] ?? models.value.find((m) => m.is_default) ?? models.value[0];
+    modelId.value = candidate?.id ?? '';
+  } catch (error) {
+    modelLoadError.value = `模型加载失败。${(error as Error).message}`;
+    modelId.value = '';
+  } finally {
+    loadingModels.value = false;
   }
 }
 
-watch(selectedId, () => highlightSelected());
-watch(gizmoMode, () => gizmo?.setMode(gizmoMode.value));
-
-// ---------- 编辑操作 ----------
-
-function snapshot(): string {
-  return JSON.stringify({ objects: objects.value, cameras: cameras.value });
+function commit(next: SceneGraph) {
+  const note = draftNotes.get(graph.value);
+  if (note) draftNotes.set(next, note);
+  graph.value = next;
 }
 
-function pushUndo() {
-  undoStack.value.push(snapshot());
-  if (undoStack.value.length > 100) undoStack.value.shift();
-  redoStack.value = [];
+function transformObject(id: string, transform: Pick<SceneObject, 'position' | 'rotation' | 'size'>) {
+  if (!locked.value) commit({ ...graph.value, objects: graph.value.objects.map((o) => o.id === id ? { ...o, ...transform } : o) });
 }
-
-function restore(json: string) {
-  const data = JSON.parse(json) as { objects: SceneObject[]; cameras: CameraPreset[] };
-  objects.value = data.objects;
-  cameras.value = data.cameras;
-  rebuildScene();
-}
-
-function undo() {
-  const prev = undoStack.value.pop();
-  if (!prev) return;
-  redoStack.value.push(snapshot());
-  restore(prev);
-  dirty.value = true;
-}
-
-function redo() {
-  const next = redoStack.value.pop();
-  if (!next) return;
-  undoStack.value.push(snapshot());
-  restore(next);
-  dirty.value = true;
-}
-
-function addObject() {
-  const def = ADD_TYPES.find((t) => t.value === addType.value) ?? ADD_TYPES[3];
-  pushUndo();
-  const id = `obj_${Math.random().toString(36).slice(2, 10)}`;
-  objects.value = [
-    ...objects.value,
-    {
-      id,
-      name: `${def.label} ${objects.value.length + 1}`,
-      object_type: def.value as SceneObject['object_type'],
-      position: [0, def.size[1] / 2, 0],
-      rotation: [0, 0, 0],
-      size: [...def.size] as [number, number, number],
-      material: { color: def.color },
-    },
-  ];
-  selectedId.value = id;
-  dirty.value = true;
-  rebuildScene();
-}
-
-function removeSelected() {
-  if (!selectedId.value) return;
-  pushUndo();
-  objects.value = objects.value.filter((o) => o.id !== selectedId.value);
-  selectedId.value = null;
-  dirty.value = true;
-  rebuildScene();
-}
-
-function duplicateSelected() {
-  const src = selected.value;
-  if (!src) return;
-  pushUndo();
-  const id = `obj_${Math.random().toString(36).slice(2, 10)}`;
-  const copy: SceneObject = {
-    ...src,
-    id,
-    name: `${src.name} 副本`,
-    position: [src.position[0] + 1, src.position[1], src.position[2]],
-  };
-  objects.value = [...objects.value, copy];
-  selectedId.value = id;
-  dirty.value = true;
-  rebuildScene();
-}
-
-function updateSelectedField(field: 'position' | 'rotation' | 'size', index: number, value: number) {
-  const o = selected.value;
-  if (!o) return;
-  pushUndo();
-  const arr = [...(o[field] as [number, number, number])] as [number, number, number];
-  arr[index] = value;
-  objects.value = objects.value.map((x) => (x.id === o.id ? { ...x, [field]: arr } : x));
-  dirty.value = true;
-  rebuildScene();
-}
-
-// ---------- 保存版本 ----------
 
 async function save() {
+  if (locked.value || !dirty.value) return;
   saving.value = true;
+  const snapshot = graph.value;
   try {
-    const res = await api.post<SceneVersion>(`/scenes/${props.sceneId}/versions`, {
-      scene_graph_json: graphOf(),
-      change_note: '编辑器保存',
+    const version = await api.post<SceneVersion>(`/scenes/${props.sceneId}/versions`, {
+      scene_graph_json: snapshot,
+      base_version_id: versionId.value || undefined,
+      change_note: draftNotes.get(snapshot) ?? '3D 编辑器保存',
     });
-    versionInfo.value = { version: res.version, id: res.id, change_note: res.change_note };
-    versions.value = await api.get<SceneVersion[]>(`/scenes/${props.sceneId}/versions`);
-    dirty.value = false;
-    ElMessage.success(`已保存版本 v${res.version}`);
-  } catch (e) {
-    ElMessage.error((e as Error).message);
+    versionId.value = version.id;
+    versions.value = [...versions.value, version];
+    savedGraph.value = snapshot;
+    draftNotes.delete(snapshot);
+    await loadEffectReferences();
+    ElMessage.success(`已保存版本 v${version.version}`);
+  } catch (error) {
+    ElMessage.error((error as Error).message);
   } finally {
     saving.value = false;
   }
 }
 
+async function confirmDiscard() {
+  if (!dirty.value) return true;
+  return ElMessageBox.confirm('当前场景草稿尚未保存。确定离开当前版本？', '未保存的场景', { type: 'warning' })
+    .then(() => true).catch(() => false);
+}
+
 async function switchVersion(id: string) {
-  if (dirty.value) {
-    const ok = await ElMessageBox.confirm('当前有未保存修改，切换版本将丢失。继续？', '确认', { type: 'warning' }).catch(() => false);
-    if (!ok) return;
-  }
-  const v = versions.value.find((x) => x.id === id);
-  if (!v) return;
-  versionInfo.value = { version: v.version, id: v.id, change_note: v.change_note };
-  objects.value = v.scene_graph_json?.objects ?? [];
-  cameras.value = v.scene_graph_json?.cameras ?? [];
-  dirty.value = false;
-  rebuildScene();
+  const version = versions.value.find((v) => v.id === id);
+  if (!version || id === versionId.value || locked.value || !(await confirmDiscard())) return;
+  useVersion(version);
+  await Promise.all([frameScene(), loadEffectReferences()]);
 }
 
-// ---------- 自然语言编辑 ----------
+async function back() {
+  if (!generating.value && !saving.value && await confirmDiscard()) emit('back');
+}
 
-async function previewOperations() {
-  if (!nlInstruction.value.trim()) return;
-  nlLoading.value = true;
-  nlResult.value = null;
-  try {
-    const res = await api.post<{ async?: boolean; task_id?: string; preview?: unknown; operations?: Array<Record<string, unknown>> }>(
-      `/scenes/${props.sceneId}/operations/preview`,
-      { instruction: nlInstruction.value, version_id: versionInfo.value?.id },
-    );
-    if (res.async && res.task_id) {
-      // 异步：轮询任务直到拿到 operations
-      const task = await waitTask(res.task_id);
-      const ops = (task.result as { operations?: Array<Record<string, unknown>> } | undefined)?.operations ?? [];
-      nlResult.value = { operations: ops, changes: [], errors: [] };
-    } else {
-      nlResult.value = {
-        operations: res.operations ?? [],
-        changes: [],
-        errors: [],
-      };
+async function waitTask(id: string, update?: (task: GenerationTask) => void): Promise<GenerationTask> {
+  for (let attempt = 0; attempt < 180 && !disposed; attempt++) {
+    const task = await api.get<GenerationTask>(`/tasks/${id}`);
+    if (task.status === 'Succeeded') return task;
+    if (task.status === 'Failed' || task.status === 'Cancelled' || task.status === 'PartialSucceeded') {
+      throw new Error(task.error?.message ?? task.stage ?? '任务未完成');
     }
-    if (!nlResult.value.operations.length) {
-      ElMessage.warning('未能解析出可执行的场景操作');
-    }
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    nlLoading.value = false;
+    update?.(task);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
+  throw new Error('等待任务超时，可在任务中心查看进度');
 }
 
-async function waitTask(taskId: string): Promise<{ result?: unknown; status?: string; error?: { message?: string } }> {
-  for (let i = 0; i < 120; i++) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const t = await api.get<{ status: string; result?: unknown; error?: { message?: string } }>(`/tasks/${taskId}`);
-    if (['Succeeded', 'Failed'].includes(t.status)) return t;
-  }
-  throw new Error('任务超时');
-}
-
-async function applyOperations() {
-  if (!nlResult.value?.operations?.length) return;
+async function generate(instruction: string, saveAfterGeneration = false) {
+  const model = models.value.find((m) => m.id === modelId.value);
+  if (!model || locked.value) return;
+  generating.value = true;
+  let generated = false;
+  generationError.value = '';
+  generationStatus.value = '正在提交生成任务…';
+  messages.value = [...messages.value, { role: 'user', content: instruction }];
+  void chat.value?.scrollToLatest();
   try {
-    const res = await api.post<{ version: SceneVersion }>(`/scenes/${props.sceneId}/operations/apply`, {
-      operations: nlResult.value.operations,
-      change_note: `自然语言编辑：${nlInstruction.value.slice(0, 30)}`,
-      base_version_id: versionInfo.value?.id,
+    const start = await api.post<{ task_id: string }>(`/scenes/${props.sceneId}/generate`, {
+      model_id: model.id, instruction, scene_graph_json: graph.value,
     });
-    ElMessage.success(`已应用 ${res.version ? res.version.version : ''} 个操作，生成新版本`);
-    nlVisible.value = false;
-    nlInstruction.value = '';
-    nlResult.value = null;
-    await loadScene();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  }
-}
-
-// ---------- 视图渲染 ----------
-
-function openRender() {
-  camDialog.value = true;
-  renderImages.value = [];
-}
-
-function alignCamera(c: CameraPreset) {
-  if (!cam || !controls) return;
-  cam.position.set(c.position[0], c.position[1], c.position[2]);
-  controls.target.set(c.target[0], c.target[1], c.target[2]);
-  controls.update();
-}
-
-async function renderView(c: CameraPreset, stylize: boolean) {
-  renderLoading.value = true;
-  try {
-    const res = await api.post<{ task_id: string }>(`/scenes/${props.sceneId}/render_view`, {
-      camera_id: c.id,
-      version_id: versionInfo.value?.id,
-      stylize,
-      width: 960,
-      height: 540,
+    const task = await waitTask(start.task_id, (task) => {
+      generationStatus.value = task.stage ?? '正在生成场景…';
     });
-    const task = await waitTask(res.task_id);
-    const ids = (task.result as { output_media_ids?: string[] } | undefined)?.output_media_ids ?? [];
-    for (const id of ids) {
-      const m = await api.get<{ storage_uri: string; media_type: string }>(`/media/${id}`);
-      mediaMap.value = { ...mediaMap.value, [id]: m };
-      renderImages.value = [
-        ...renderImages.value,
-        { url: `/media/${m.storage_uri.replace(/^media\//, '')}`, label: stylize ? `${c.name} · AI 风格化` : `${c.name} · Clay` },
-      ];
-    }
-    if (!ids.length) ElMessage.warning('渲染未产出媒体');
-  } catch (e) {
-    ElMessage.error((e as Error).message);
+    if (disposed) return;
+    const result = task.result as { scene_graph_json: SceneGraph; note?: string } | undefined;
+    if (!result?.scene_graph_json) throw new Error('生成任务没有返回场景数据');
+    const draft = result.scene_graph_json;
+    const view = draft.cameras[0];
+    const cameraChanged = view && JSON.stringify(view) !== JSON.stringify(graph.value.cameras[0]);
+    commit(draft);
+    draftNotes.set(draft, `AI 生成 · ${instruction.slice(0, 36)}`);
+    selectedId.value = null;
+    messages.value = [...messages.value, { role: 'assistant', model: model.display_name,
+      content: result.note ?? '场景已更新，可以在上方预览。', code: sceneSource(draft) }];
+    generated = true;
+    await nextTick();
+    if (cameraChanged) viewport.value?.setView(view);
+    else viewport.value?.frameScene();
+  } catch (error) {
+    if (!disposed) generationError.value = (error as Error).message;
   } finally {
-    renderLoading.value = false;
+    generating.value = false;
+    void chat.value?.scrollToLatest();
+  }
+  if (generated && saveAfterGeneration && !disposed) await save();
+}
+
+function showCode(source: string) {
+  code.value = source;
+  codeOpen.value = true;
+}
+
+async function copyCode() {
+  try {
+    await navigator.clipboard.writeText(code.value);
+    ElMessage.success('已复制 Three.js 代码');
+  } catch {
+    ElMessage.warning('无法访问剪贴板，可下载代码或手动复制');
   }
 }
 
-// ---------- 生命周期 ----------
+function downloadCode() {
+  const url = URL.createObjectURL(new Blob([code.value], { type: 'text/javascript;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'three-scene.js';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openEffectReferences() {
+  try {
+    const capture = viewport.value?.captureView();
+    if (!capture) throw new Error('3D 视口尚未就绪');
+    capturedView.value = capture;
+    effectReferenceOpen.value = true;
+    void loadEffectReferences();
+  } catch (error) {
+    ElMessage.error((error as Error).message);
+  }
+}
+
+async function generateEffectReference() {
+  const capture = capturedView.value;
+  if (!versionId.value || !capture || dirty.value || generatingEffectReference.value) return;
+  generatingEffectReference.value = true;
+  effectReferenceStatus.value = '正在提交生成任务…';
+  try {
+    const start = await api.post<{ task_id: string }>(`/scenes/${props.sceneId}/effect-references`, {
+      version_id: versionId.value,
+      camera: capture.camera,
+      reference_image_data_url: capture.imageDataUrl,
+      width: capture.width,
+      height: capture.height,
+      prompt: effectReferencePrompt.value.trim() || undefined,
+    });
+    const task = await waitTask(start.task_id, (currentTask) => {
+      effectReferenceStatus.value = currentTask.stage ?? '正在生成效果参考图…';
+    });
+    if (disposed) return;
+    const result = task.result as { media_id?: string; output_media_ids?: string[]; reference_media_ids?: string[] } | undefined;
+    const generatedIds = result?.media_id ? [result.media_id] : result?.output_media_ids ?? task.output_media_ids ?? [];
+    const referenceIds = result?.reference_media_ids
+      ?? [...new Set([...(currentVersion.value?.reference_media_ids ?? []), ...generatedIds])];
+    versions.value = versions.value.map((version) => version.id === versionId.value
+      ? { ...version, reference_media_ids: referenceIds }
+      : version);
+    await loadEffectReferences();
+    ElMessage.success('效果参考图已生成并保存到当前场景版本');
+  } catch (error) {
+    if (!disposed) ElMessage.error((error as Error).message);
+  } finally {
+    generatingEffectReference.value = false;
+    effectReferenceStatus.value = '';
+  }
+}
+
+async function removeEffectReference(image: (typeof effectReferences.value)[number]) {
+  if (generatingEffectReference.value) return;
+  const confirmed = await ElMessageBox.confirm(
+    `将「${image.filename}」从当前场景版本的效果参考中移除？`,
+    '移除效果参考图',
+    { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消' },
+  ).then(() => true).catch(() => false);
+  if (!confirmed || !versionId.value) return;
+  try {
+    const version = await api.delete<SceneVersion>(`/scenes/${props.sceneId}/versions/${versionId.value}/effect-references/${image.id}`);
+    versions.value = versions.value.map((item) => item.id === version.id ? version : item);
+    effectReferences.value = effectReferences.value.filter((item) => item.id !== image.id);
+    ElMessage.success('已从当前场景版本移除效果参考图');
+  } catch (error) {
+    ElMessage.error((error as Error).message);
+  }
+}
 
 onMounted(async () => {
-  initThree();
-  await loadScene();
+  await Promise.all([loadScene(), loadModels()]);
+  if (!disposed && props.initialInstruction && !loadError.value && modelId.value) {
+    void generate(props.initialInstruction, true);
+  }
 });
-
-onBeforeUnmount(() => {
-  resizeObserver?.disconnect();
-  controls?.dispose();
-  gizmo?.dispose();
-  renderer?.dispose();
-  renderer?.domElement?.remove();
-});
-
-watch(() => props.sceneId, () => { void loadScene(); });
+onBeforeUnmount(() => { disposed = true; });
 </script>
 
 <template>
-  <div style="display: flex; height: 100%; min-height: 420px">
-    <!-- 左：对象与属性 -->
-    <div style="width: 268px; border-right: 1px solid var(--wb-border); background: var(--wb-panel); padding: 12px; overflow-y: auto; flex-shrink: 0">
-      <h3 style="margin: 0 0 8px; font-size: 14px">场景对象（{{ objects.length }}）</h3>
+  <div class="scene-editor">
+    <section class="scene-panel" aria-label="场景编辑器">
+      <header class="scene-header">
+        <div class="scene-title">
+          <el-button text :icon="Back" :disabled="saving || generating || generatingEffectReference" @click="back">返回列表</el-button>
+          <h1>{{ sceneName }}</h1>
+          <span v-if="dirty" class="draft-state">未保存</span>
+        </div>
+        <div class="scene-actions">
+          <el-dropdown v-if="currentVersion" :disabled="locked" trigger="click" placement="bottom-end" @command="switchVersion">
+            <el-button size="small" aria-label="切换场景版本">v{{ currentVersion.version }}</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="version in [...versions].reverse()" :key="version.id" :command="version.id" :disabled="version.id === versionId">
+                  v{{ version.version }} · {{ version.change_note || '场景版本' }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button size="small" :disabled="locked || dirty || !versionId || !graph.objects.length" @click="openEffectReferences">
+            最终效果参考<template v-if="effectReferences.length">（{{ effectReferences.length }}）</template>
+          </el-button>
+          <el-button size="small" type="primary" :loading="saving" :disabled="locked || !dirty" @click="save">保存版本</el-button>
+        </div>
+      </header>
 
-      <div style="display: flex; gap: 6px; margin-bottom: 8px">
-        <el-select v-model="addType" size="small" style="width: 96px">
-          <el-option v-for="t in ADD_TYPES" :key="t.value" :label="t.label" :value="t.value" />
-        </el-select>
-        <el-button size="small" type="primary" @click="addObject">添加</el-button>
+      <div class="scene-stage" v-loading="loading">
+        <SceneViewport ref="viewport" :graph="graph" :selected-id="selectedId" mode="translate" :locked="locked"
+          @select="selectedId = $event" @transform="transformObject" />
+        <div v-if="loadError" class="stage-message" role="alert">
+          <span>{{ loadError }}</span><el-button size="small" @click="loadScene">重试</el-button>
+        </div>
+        <div v-else-if="!loading && !graph.objects.length" class="stage-message blank" aria-hidden="true">在下方描述场景以开始生成</div>
+        <div class="view-tools">
+          <el-button size="small" :icon="Aim" title="适应场景" aria-label="适应场景" @click="frameScene" />
+          <el-button size="small" :icon="Document" title="查看当前 Three.js 代码" aria-label="查看当前 Three.js 代码"
+            :disabled="loading || !!loadError" @click="showCode(sceneSource(graph))" />
+        </div>
+        <div class="stage-overlay">
+          <SceneGenerationChat ref="chat" v-model:model-id="modelId" class="stage-chat" :models="models" :messages="messages"
+            :loading-models="loadingModels" :model-load-error="modelLoadError" :disabled="loading || saving || !!loadError"
+            :busy="generating" :status="generationStatus" :error="generationError"
+            @submit="generate" @code="showCode" @reload-models="loadModels" />
+          <div class="stage-status"><span>{{ selected ? `已选中 ${selected.name}` : '拖动旋转 · 滚轮缩放 · 点击选中' }}</span></div>
+        </div>
       </div>
+    </section>
 
-      <div style="display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap">
-        <el-button-group size="small">
-          <el-button :type="gizmoMode === 'translate' ? 'primary' : ''" @click="gizmoMode = 'translate'">移动</el-button>
-          <el-button :type="gizmoMode === 'rotate' ? 'primary' : ''" @click="gizmoMode = 'rotate'">旋转</el-button>
-          <el-button :type="gizmoMode === 'scale' ? 'primary' : ''" @click="gizmoMode = 'scale'">缩放</el-button>
-        </el-button-group>
-        <el-button size="small" @click="undo" :disabled="!undoStack.length">撤销</el-button>
-        <el-button size="small" @click="redo" :disabled="!redoStack.length">重做</el-button>
-        <el-button size="small" @click="duplicateSelected" :disabled="!selected">复制</el-button>
-        <el-button size="small" type="danger" @click="removeSelected" :disabled="!selected">删除</el-button>
-      </div>
-
-      <el-button size="small" type="success" style="width: 100%; margin-bottom: 10px" :loading="saving" @click="save">
-        保存为新版本{{ versionInfo ? `（当前 v${versionInfo.version}）` : '' }}
-      </el-button>
-
-      <div style="max-height: 190px; overflow-y: auto; border: 1px solid var(--wb-border); border-radius: 6px; margin-bottom: 10px">
-        <div
-          v-for="o in objects"
-          :key="o.id"
-          style="padding: 5px 8px; cursor: pointer; font-size: 12px; border-bottom: 1px solid var(--wb-border)"
-          :style="o.id === selectedId ? 'background: rgba(91,140,255,.16)' : ''"
-          @click="selectedId = o.id">
-          {{ o.name }}
-          <span style="color: var(--wb-text-faint); font-size: 10px; margin-left: 4px">{{ o.object_type }}</span>
-        </div>
-        <div v-if="!objects.length" style="padding: 8px; font-size: 12px; color: var(--wb-text-faint)">暂无对象</div>
-      </div>
-
-      <template v-if="selected">
-        <el-divider content-position="left">属性</el-divider>
-        <div style="font-size: 11px; color: var(--wb-text-dim); margin-bottom: 4px">位置（米）</div>
-        <div style="display: flex; gap: 4px; margin-bottom: 8px">
-          <el-input-number v-for="(v, i) in (selected.position as number[])" :key="'p' + i" :model-value="v" size="small"
-            :step="0.1" style="width: 74px" @change="(nv: number) => updateSelectedField('position', i, nv)" />
-        </div>
-        <div style="font-size: 11px; color: var(--wb-text-dim); margin-bottom: 4px">尺寸（米）</div>
-        <div style="display: flex; gap: 4px; margin-bottom: 8px">
-          <el-input-number v-for="(v, i) in (selected.size as number[])" :key="'s' + i" :model-value="v" size="small"
-            :step="0.1" style="width: 74px" @change="(nv: number) => updateSelectedField('size', i, nv)" />
-        </div>
-        <div style="font-size: 11px; color: var(--wb-text-dim); margin-bottom: 4px">旋转（弧度）</div>
-        <div style="display: flex; gap: 4px">
-          <el-input-number v-for="(v, i) in (selected.rotation as number[])" :key="'r' + i" :model-value="v" size="small"
-            :step="0.1" style="width: 74px" @change="(nv: number) => updateSelectedField('rotation', i, nv)" />
-        </div>
+    <el-dialog v-model="codeOpen" title="Three.js 场景代码" width="min(720px, 94vw)" destroy-on-close>
+      <pre class="scene-code"><code>{{ code }}</code></pre>
+      <template #footer>
+        <el-button @click="downloadCode">下载代码</el-button>
+        <el-button type="primary" @click="copyCode">复制代码</el-button>
       </template>
-
-      <el-divider content-position="left">版本</el-divider>
-      <div style="max-height: 150px; overflow-y: auto; font-size: 12px">
-        <div v-for="v in [...versions].reverse()" :key="v.id"
-          style="padding: 4px 6px; cursor: pointer; border-radius: 4px"
-          :style="v.id === versionInfo?.id ? 'background: rgba(91,140,255,.16)' : ''"
-          @click="switchVersion(v.id)">
-          v{{ v.version }} · {{ v.change_note ?? '—' }}
-          <span style="color: var(--wb-text-faint); font-size: 10px"> {{ new Date(v.created_at).toLocaleTimeString('zh-CN') }}</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- 中：3D 视口 -->
-    <div ref="container" style="flex: 1; position: relative; min-width: 0">
-      <div style="position: absolute; top: 8px; left: 8px; z-index: 3; display: flex; gap: 6px">
-        <el-tag v-if="dirty" size="small" type="warning">未保存</el-tag>
-        <el-tag v-else-if="versionInfo" size="small" type="success">v{{ versionInfo.version }}</el-tag>
-      </div>
-      <div style="position: absolute; top: 8px; right: 8px; z-index: 3; display: flex; gap: 6px">
-        <el-button size="small" @click="nlVisible = true">自然语言编辑</el-button>
-        <el-button size="small" type="primary" @click="openRender">渲染视图</el-button>
-      </div>
-    </div>
-
-    <!-- 自然语言编辑 -->
-    <el-dialog v-model="nlVisible" title="自然语言修改白模" width="560">
-      <el-input v-model="nlInstruction" type="textarea" :rows="3"
-        placeholder="例如：添加一把椅子，把大窗向左移动 0.5 米" />
-      <el-button size="small" type="primary" style="margin-top: 8px" :loading="nlLoading" @click="previewOperations">
-        解析并预览
-      </el-button>
-      <div v-if="nlResult" style="margin-top: 12px">
-        <el-alert v-if="nlResult.errors?.length" type="error" :closable="false" :title="nlResult.errors.join('；')" />
-        <div style="font-size: 12px; margin-bottom: 6px">解析到 {{ nlResult.operations?.length ?? 0 }} 个操作：</div>
-        <pre style="font-size: 11px; background: var(--wb-panel-2); padding: 8px; border-radius: 6px; max-height: 200px; overflow: auto">{{ JSON.stringify(nlResult.operations, null, 1) }}</pre>
-        <el-button size="small" type="success" style="margin-top: 8px" @click="applyOperations">确认应用</el-button>
-      </div>
     </el-dialog>
 
-    <!-- 视图渲染 -->
-    <el-dialog v-model="camDialog" title="机位视图渲染（场景版本 + Camera）" width="760" @opened="openRender">
-      <div v-for="c in cameras" :key="c.id" style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
-        <span style="flex: 1; font-size: 13px">{{ c.name }}</span>
-        <el-button size="small" @click="alignCamera(c)">预览机位</el-button>
-        <el-button size="small" type="primary" :loading="renderLoading" @click="renderView(c, false)">Clay 渲染</el-button>
-        <el-button size="small" type="success" :loading="renderLoading" @click="renderView(c, true)">Clay + AI 风格化</el-button>
-      </div>
-      <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px">
-        <div v-for="(img, i) in renderImages" :key="i">
-          <img
-            :src="img.url"
-            style="max-width: 320px; border-radius: 8px; border: 1px solid var(--wb-border); cursor: zoom-in"
-            title="点击放大"
-            @click="zoomImage = img.url" />
-          <div style="font-size: 11px; color: var(--wb-text-dim); text-align: center">{{ img.label }}</div>
+    <el-dialog v-model="effectReferenceOpen" title="最终效果参考图" width="min(780px, 94vw)"
+      :close-on-click-modal="!generatingEffectReference" :show-close="!generatingEffectReference">
+      <div class="effect-reference-form">
+        <div v-if="capturedView" class="effect-reference-source">
+          <img :src="capturedView.imageDataUrl" alt="当前 3D 视口截图" />
+          <div><strong>当前视角</strong><span>{{ capturedView.width }} × {{ capturedView.height }}</span></div>
+        </div>
+        <el-form-item label="生成提示词">
+          <el-input v-model="effectReferencePrompt" type="textarea" :rows="3" maxlength="1000" show-word-limit
+            placeholder="可选。描述希望呈现的材质、色彩或风格，生成时会参考当前视口截图。" />
+        </el-form-item>
+        <div class="effect-reference-submit">
+          <span v-if="effectReferenceStatus" role="status">{{ effectReferenceStatus }}</span>
+          <el-button type="primary" :loading="generatingEffectReference" :disabled="!capturedView || dirty"
+            @click="generateEffectReference">生成效果参考图</el-button>
         </div>
       </div>
-    </el-dialog>
 
+      <el-divider content-position="left">当前版本的效果参考图</el-divider>
+      <div v-if="effectReferences.length" class="effect-reference-grid">
+        <article v-for="image in effectReferences" :key="image.id" class="effect-reference-card">
+          <button type="button" class="effect-reference-preview" :aria-label="`预览${image.cameraName}效果参考图`"
+            @click="zoomImage = image.url">
+            <img :src="image.url" :alt="`${image.cameraName}最终效果参考图`" />
+          </button>
+          <div class="effect-reference-details">
+            <span>{{ image.cameraName }}</span>
+            <el-button size="small" type="danger" text :icon="Delete" :disabled="generatingEffectReference"
+              @click="removeEffectReference(image)">删除</el-button>
+          </div>
+          <p v-if="image.prompt" class="effect-reference-prompt" :title="image.prompt">{{ image.prompt }}</p>
+        </article>
+      </div>
+      <el-empty v-else :image-size="60" description="还没有效果参考图。生成后会自动用于后续镜头画面生成。" />
+    </el-dialog>
     <MediaLightbox :visible="!!zoomImage" :src="zoomImage" media-type="image" title="场景视图" @close="zoomImage = ''" />
   </div>
 </template>
+
+<style scoped>
+.scene-editor { min-width: 0; }
+.scene-panel { min-width: 0; overflow: hidden; border: 1px solid var(--wb-border); border-radius: 12px; background: var(--wb-panel); }
+.scene-header { min-height: 53px; display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; padding: 8px 13px; }
+.scene-title, .scene-actions { display: flex; align-items: center; gap: 8px; }
+.scene-title { min-width: 0; }
+.scene-title .el-button { padding: 0 6px; }
+.scene-title h1 { color: var(--wb-text-strong); font-size: 16px; font-weight: 650; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scene-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.draft-state { color: var(--el-color-warning); font-size: 11px; white-space: nowrap; }
+.scene-stage { position: relative; height: clamp(360px, calc(100dvh - 156px), 780px); background: #161b24; }
+.view-tools { position: absolute; top: 12px; z-index: 1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 5px; border: 1px solid #879ab144; border-radius: 9px; background: #111722bc; }
+.view-tools { right: 12px; }
+.view-tools .el-button + .el-button { margin-left: 0; }
+.stage-overlay {
+  position: absolute;
+  z-index: 1;
+  inset: auto 12px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-height: calc(100% - 112px);
+  pointer-events: none;
+}
+.stage-chat { width: min(100%, 430px); min-height: 0; pointer-events: auto; }
+.stage-status { align-self: flex-start; flex: none; max-width: 100%; }
+.stage-status span { display: block; padding: 5px 8px; border-radius: 6px; background: #101620bb; color: #d4deed; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-message { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: 80%; display: flex; align-items: center; gap: 10px; color: #e3eaf5; background: #111722bf; border-radius: 8px; padding: 7px 10px; font-size: 13px; }
+.stage-message.blank { pointer-events: none; text-align: center; }
+.scene-code { max-height: 60vh; margin: 0; padding: 14px 16px; overflow: auto; border: 1px solid var(--wb-border); border-radius: 8px; background: var(--wb-panel-2); color: var(--wb-text); white-space: pre; font-size: 12px; line-height: 1.6; tab-size: 2; }
+.effect-reference-form :deep(.el-form-item) { margin-bottom: 14px; }
+.effect-reference-source { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.effect-reference-source img { display: block; max-width: min(240px, 48%); max-height: 150px; border-radius: 8px; object-fit: contain; background: var(--wb-panel-2); }
+.effect-reference-source div { display: grid; gap: 4px; color: var(--wb-text-strong); font-size: 13px; }
+.effect-reference-source span { color: var(--wb-text-dim); font-size: 12px; }
+.effect-reference-submit { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 10px; }
+.effect-reference-submit > span { margin-right: auto; color: var(--wb-text-dim); font-size: 12px; }
+.effect-reference-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.effect-reference-card { min-width: 0; padding: 7px; border: 1px solid var(--wb-border); border-radius: 9px; background: var(--wb-panel-2); }
+.effect-reference-preview { display: block; width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 6px; background: #111722; cursor: zoom-in; }
+.effect-reference-preview img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.effect-reference-details { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 5px; color: var(--wb-text-strong); font-size: 12px; }
+.effect-reference-details span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.effect-reference-details .el-button { margin-left: 0; }
+.effect-reference-prompt { display: -webkit-box; max-height: 3.6em; margin: 3px 0 0; overflow: hidden; color: var(--wb-text-dim); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+@media (max-width: 620px) {
+  .scene-header { padding-inline: 8px; }
+  .view-tools { right: 8px; }
+  .stage-overlay { inset-inline: 8px; }
+}
+</style>

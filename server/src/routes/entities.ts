@@ -4,16 +4,18 @@ import { col } from '../core/store.js';
 import { newId, nowIso } from '../core/ids.js';
 import { emit } from '../core/events.js';
 import { submitTask } from '../services/tasks/taskEngine.js';
-import { previewOperations, applyOperations, createSceneVersion, roomTemplate, streetTemplate, officeTemplate } from '../services/scene/sceneOps.js';
+import { previewOperations, applyOperations, createSceneVersion, emptyScene, isSceneGraph, roomTemplate, streetTemplate, officeTemplate } from '../services/scene/sceneOps.js';
+import { getSceneTextModel } from '../services/scene/sceneDraft.js';
 import { saveMediaBuffer, defaultWorkspaceId, getMedia, mediaStorage } from '../services/media/mediaService.js';
 import { actorOf, audit, h, HttpError, listQuery, ok, parseId } from './helpers.js';
 import type {
-  Asset, AssetVersion, Character, CharacterAction, CharacterExpression, CharacterIngestion, CharacterLook,
+  Asset, AssetVersion, CameraPreset, Character, CharacterAction, CharacterExpression, CharacterIngestion, CharacterLook,
   CharacterVersion, CharacterView, CharacterViewType, Project, ProjectType, Scene, SceneGraph, SceneOperation,
   SceneVersion, VoiceProfile, Workspace,
 } from '../domain/types.js';
-import { validateModelBindings } from '../services/models/registry.js';
-import { characterKit, identityReferenceHint, listViews, primaryView, readyViews, referenceMediaIds, scheduleViewCompletion, VIEW_TYPES, viewPromptOf } from '../services/character/characterKit.js';
+import { getModel, getProvider, routeModelForProject, validateModelBindings } from '../services/models/registry.js';
+import { sceneEffectReferenceIds } from '../services/scene/sceneReferences.js';
+import { characterKit, identityReferenceHint, kitReadiness, listActions, listExpressions, listViews, primaryView, readyViews, referenceMediaIds, scheduleViewCompletion, VIEW_TYPES, viewPromptOf } from '../services/character/characterKit.js';
 
 export const entityRouter = Router();
 
@@ -160,7 +162,27 @@ entityRouter.get('/projects/:id/overview', h(async (req, res) => {
 
 entityRouter.get('/characters', h(async (req, res) => {
   const { items, total } = listQuery(col<Character>('characters').all(), req, [{ key: 'workspace_id' }, { key: 'project_id' }]);
-  ok(res, { items, total });
+  const enriched = items.map((c) => {
+    const primary = primaryView(c.id);
+    const primaryMedia = primary?.media_id ? getMedia(primary.media_id) : undefined;
+    const readiness = kitReadiness(c.id);
+    const expressions = listExpressions(c.id);
+    const actions = listActions(c.id);
+    return {
+      ...c,
+      kit_summary: {
+        primary_media_id: primary?.media_id ?? null,
+        primary_storage_uri: primaryMedia?.storage_uri ?? null,
+        view_count: readiness.view_count,
+        expression_count: readiness.expression_count,
+        action_count: readiness.action_count,
+        readiness_level: readiness.level,
+        expression_labels: expressions.map((e) => e.label),
+        action_labels: actions.map((a) => a.label),
+      },
+    };
+  });
+  ok(res, { items: enriched, total });
 }));
 
 entityRouter.post('/characters', h(async (req, res) => {
@@ -176,23 +198,81 @@ entityRouter.post('/characters', h(async (req, res) => {
     name: body.name,
     handle: body.handle,
     identity_profile: body.identity_profile ?? {},
-    status: 'draft',
+    status: body.status ?? 'draft',
   } as Character);
-  // 默认身份版本
-  const ver = col<CharacterVersion>('character_versions').insert({
-    id: newId('cver'),
-    created_at: nowIso(),
-    updated_at: nowIso(),
-    character_id: character.id,
-    version: 1,
-    identity_refs: [],
-    description: '初始身份版本',
-    model_refs: [],
-    status: 'active',
-  } as CharacterVersion);
-  col<Character>('characters').update(character.id, { active_version_id: ver.id });
   audit(actorOf(req), 'create', 'character', character.id);
   ok(res, character);
+}));
+
+/**
+ * 新建角色前的「候选主图」生成：
+ * 支持纯大段文字描述文生图，或上传多张参考图结合文字描述图生图；
+ * 支持选择生图模型、单次生成 1~4 张，并允许连续多次点击叠加对比后挑选角色主图。
+ */
+entityRouter.post('/characters/preview-image', h(async (req, res) => {
+  const body = (req.body ?? {}) as {
+    project_id?: string;
+    name?: string;
+    prompt?: string;
+    negative_prompt?: string;
+    model_id?: string;
+    reference_media_ids?: string[];
+    width?: number;
+    height?: number;
+    seed?: number;
+    count?: number;
+  };
+  const promptText = (body.prompt ?? '').trim();
+  const refIds = (body.reference_media_ids ?? []).filter((id) => {
+    const m = getMedia(id);
+    return Boolean(m && m.media_type === 'image');
+  });
+  if (!promptText && !refIds.length) {
+    throw new HttpError(400, '请输入角色文字描述，或上传至少一张参考图');
+  }
+  const { getModel, routeModelForProject } = await import('../services/models/registry.js');
+  const explicit = body.model_id ? getModel(body.model_id) : undefined;
+  const model = (explicit && explicit.enabled && (explicit.capability === 'image_gen' || explicit.capability === 'image_edit'))
+    ? explicit
+    : routeModelForProject('image_gen', body.project_id ?? null);
+  if (!model) {
+    throw new HttpError(400, '没有可用的图像生成模型，请在「模型管理」中启用至少一个图片生成模型');
+  }
+  const count = Math.min(4, Math.max(1, Number(body.count ?? 1)));
+  const finalPrompt = promptText
+    || `角色「${body.name?.trim() || '新角色'}」标准正面人物形象图，参考所给图片的人物特征与画风，五官清晰，正面构图，纯净背景，高细节。`;
+  const taskIds: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const seed = body.seed != null ? body.seed + i : undefined;
+    const task = submitTask({
+      task_type: 'character.preview.generate',
+      queue: 'GPU-IMAGE',
+      input: {
+        name: body.name?.trim() || '新角色',
+        prompt: finalPrompt,
+        negative_prompt: body.negative_prompt?.trim() || undefined,
+        model_id: model.id,
+        reference_media_ids: refIds,
+        width: body.width ?? 1024,
+        height: body.height ?? 1024,
+        seed,
+      },
+      project_id: body.project_id ?? null,
+      model_id: model.id,
+    });
+    taskIds.push(task.id);
+  }
+  audit(actorOf(req), 'generate_preview', 'character', body.name || 'draft', {
+    model: model.display_name,
+    count,
+    reference_count: refIds.length,
+  });
+  ok(res, {
+    task_id: taskIds[0],
+    task_ids: taskIds,
+    model: { id: model.id, display_name: model.display_name },
+    reference_count: refIds.length,
+  });
 }));
 
 entityRouter.get('/characters/:id', h(async (req, res) => {
@@ -364,6 +444,10 @@ entityRouter.post('/characters/:id/views', h(async (req, res) => {
       if (v.id !== view.id && v.is_primary) col<CharacterView>('character_views').update(v.id, { is_primary: false });
     }
   }
+  // 上传参考图后自动将草稿角色标记为可用
+  if (character.status === 'draft') {
+    col<Character>('characters').update(characterId, { status: 'ready' });
+  }
   audit(actorOf(req), 'create', 'character_view', view.id, { view_type: view.view_type });
   ok(res, view);
 }));
@@ -376,21 +460,34 @@ entityRouter.post('/characters/:id/views/auto-complete', h(async (req, res) => {
   const characterId = parseId(req);
   const character = col<Character>('characters').get(characterId);
   if (!character) throw new HttpError(404, '角色不存在');
-  const body = req.body as { view_types?: CharacterViewType[]; prompt_suffix?: string };
+  const body = req.body as {
+    view_types?: CharacterViewType[];
+    prompt_suffix?: string;
+    model_id?: string;
+    anchor_media_id?: string;
+  };
   const types = body.view_types?.length ? body.view_types : undefined;
   for (const t of types ?? []) {
     if (!VIEW_TYPES.some((v) => v.key === t)) throw new HttpError(400, `视角类型不合法：${t}`);
   }
-  // 锚点：正面头像优先，否则任意已就绪视角（正面头像是最佳基准）
+  // 锚点：显式指定 > 主参考图 > 正面头像 > 任意已就绪视角
   const ready = readyViews(characterId);
-  const anchor = ready.find((v) => v.view_type === 'front_portrait')?.media_id ?? ready[0]?.media_id;
-  if (!anchor) throw new HttpError(400, '请先上传一张角色参考图（正面头像最佳），AI 生图需要以人物为基准');
-  const submitted = scheduleViewCompletion(characterId, { viewTypes: types, promptSuffix: body.prompt_suffix, anchorMediaId: anchor });
+  const anchor = body.anchor_media_id
+    ?? primaryView(characterId)?.media_id
+    ?? ready.find((v) => v.view_type === 'front_portrait')?.media_id
+    ?? ready[0]?.media_id;
+  if (!anchor) throw new HttpError(400, '请先选定或上传一张角色主图（正面头像最佳），AI 生图需要以人物主图为基准');
+  const submitted = scheduleViewCompletion(characterId, {
+    viewTypes: types,
+    promptSuffix: body.prompt_suffix,
+    anchorMediaId: anchor,
+    modelId: body.model_id,
+  });
   if (!submitted.length) {
     const pending = listViews(characterId).filter((v) => v.status === 'generating').length;
-    throw new HttpError(409, pending ? `已有 ${pending} 个视角正在生成中，请稍候` : '所有视角均已存在，无需补齐');
+    throw new HttpError(409, pending ? `已有 ${pending} 个视角正在生成中，请稍候` : '所选视角均已存在，如需修改请点击对应视角的「调整重生成」');
   }
-  audit(actorOf(req), 'auto_complete_views', 'character', characterId, { count: submitted.length });
+  audit(actorOf(req), 'auto_complete_views', 'character', characterId, { count: submitted.length, model_id: body.model_id ?? null });
   ok(res, { submitted, count: submitted.length });
 }));
 
@@ -431,6 +528,8 @@ entityRouter.post('/characters/:id/expressions', h(async (req, res) => {
     media_id: body.media_id,
     prompt: body.prompt,
     note: body.note,
+    face_anchor_media_id: body.face_anchor_media_id ?? null,
+    reference_media_ids: body.reference_media_ids ?? [],
     source: body.source ?? 'upload',
     model_id: body.model_id ?? null,
   } as CharacterExpression);
@@ -470,7 +569,12 @@ entityRouter.post('/characters/:id/actions', h(async (req, res) => {
     media_id: body.media_id,
     prompt: body.prompt,
     note: body.note,
+    view_ids: body.view_ids ?? [],
+    expression_ids: body.expression_ids ?? [],
+    expression_labels: body.expression_labels ?? [],
+    reference_media_ids: body.reference_media_ids ?? [],
     duration: body.duration ?? media.duration,
+    aspect_ratio: body.aspect_ratio,
     source: body.source ?? 'upload',
     model_id: body.model_id ?? null,
   } as CharacterAction);
@@ -493,121 +597,418 @@ entityRouter.delete('/actions/:id', h(async (req, res) => {
 }));
 
 /**
- * AI 生成多视角标准图：以已有参考图为人物锚点，补齐缺失的视角位。
- * 一致性优先级：正面头像 > 全身 > 45° > 侧面。
+ * AI 生成 / 调整重新生成单个视角图：
+ * 支持自定义生图模型、自定义提示词/负面提示词、画幅尺寸、Seed、以及额外参考图；
+ * 若该视角位已有记录，原地置为 generating（保留旧图直到新图成功覆盖），不产生重复记录。
  */
 entityRouter.post('/characters/:id/views/generate', h(async (req, res) => {
   const characterId = parseId(req);
   const character = col<Character>('characters').get(characterId);
   if (!character) throw new HttpError(404, '角色不存在');
-  const body = req.body as { view_type?: CharacterViewType; label?: string; prompt?: string };
+  const body = (req.body ?? {}) as {
+    view_type?: CharacterViewType;
+    label?: string;
+    prompt?: string;
+    negative_prompt?: string;
+    model_id?: string;
+    anchor_media_id?: string;
+    use_primary_anchor?: boolean;
+    include_current_view?: boolean;
+    extra_reference_media_ids?: string[];
+    width?: number;
+    height?: number;
+    seed?: number;
+  };
   const viewType = body.view_type ?? 'custom';
   if (!VIEW_TYPES.some((v) => v.key === viewType)) throw new HttpError(400, '视角类型不合法');
-  const { routeModelForProject } = await import('../services/models/registry.js');
-  const model = routeModelForProject('image_gen', character.project_id ?? null);
+
+  const { getModel, routeModelForProject } = await import('../services/models/registry.js');
+  const explicit = body.model_id ? getModel(body.model_id) : undefined;
+  const model = (explicit && explicit.enabled && (explicit.capability === 'image_gen' || explicit.capability === 'image_edit'))
+    ? explicit
+    : routeModelForProject('image_gen', character.project_id ?? null);
   if (!model) throw new HttpError(400, '没有可用的图像生成模型，请在模型管理中启用 image_gen 能力');
-  // 已有参考图作为人物锚点（排除同视角位）
-  const existing = referenceMediaIds(characterId);
-  if (!existing.length) {
-    throw new HttpError(400, '请先上传至少一张角色参考图（正面头像最佳），AI 生成其它视角需要以人物为锚点');
+
+  const existingViews = listViews(characterId);
+  const currentView = existingViews.find((v) => v.view_type === viewType);
+  const primary = primaryView(characterId);
+
+  // 组装参考图：主锚点优先 + 额外上传参考图 +（可选）当前视角旧图
+  const refs: string[] = [];
+  if (body.anchor_media_id && getMedia(body.anchor_media_id)) {
+    refs.push(body.anchor_media_id);
+  } else if (body.use_primary_anchor !== false) {
+    if (primary?.media_id && (primary.view_type !== viewType || body.include_current_view !== false)) {
+      refs.push(primary.media_id);
+    } else {
+      const other = existingViews.find((v) => v.media_id && v.view_type !== viewType);
+      if (other?.media_id) refs.push(other.media_id);
+      else if (primary?.media_id) refs.push(primary.media_id);
+    }
   }
+  if (body.include_current_view && currentView?.media_id && !refs.includes(currentView.media_id)) {
+    refs.push(currentView.media_id);
+  }
+  for (const id of body.extra_reference_media_ids ?? []) {
+    const m = getMedia(id);
+    if (m && m.media_type === 'image' && !refs.includes(id)) refs.push(id);
+  }
+  const uniqueRefs = [...new Set(refs)];
+  if (!uniqueRefs.length && !body.prompt?.trim()) {
+    throw new HttpError(400, '请提供提示词或至少一张角色参考图');
+  }
+
+  const slotLabel = body.label || VIEW_TYPES.find((v) => v.key === viewType)?.label || viewType;
   const prompt = body.prompt?.trim() || viewPromptOf(viewType, identityPromptOf(character));
+
+  // 原地复用或新建视角记录，避免同视角重复多条
+  let viewRecord: CharacterView;
+  if (currentView) {
+    viewRecord = col<CharacterView>('character_views').update(currentView.id, {
+      label: slotLabel,
+      note: prompt,
+      model_id: model.id,
+      status: 'generating',
+      error: undefined,
+    })!;
+  } else {
+    viewRecord = col<CharacterView>('character_views').insert({
+      id: newId('cview'),
+      created_at: nowIso(),
+      updated_at: nowIso(),
+      character_id: characterId,
+      view_type: viewType,
+      media_id: null,
+      label: slotLabel,
+      note: prompt,
+      is_primary: existingViews.length === 0 && viewType === 'front_portrait',
+      source: 'ai_generated',
+      model_id: model.id,
+      status: 'generating',
+    } as CharacterView);
+  }
+
   const task = submitTask({
     task_type: 'character.view.generate',
     queue: 'GPU-IMAGE',
     input: {
       character_id: characterId,
+      view_id: viewRecord.id,
       view_type: viewType,
-      label: body.label,
+      label: slotLabel,
       prompt,
+      negative_prompt: body.negative_prompt?.trim() || undefined,
       model_id: model.id,
-      reference_media_ids: existing.slice(0, 3),
+      reference_media_ids: uniqueRefs,
+      width: body.width ?? 1024,
+      height: body.height ?? (viewType === 'full_body' ? 1536 : 1024),
+      seed: body.seed,
     },
     project_id: character.project_id ?? null,
     model_id: model.id,
   });
-  audit(actorOf(req), 'generate_view', 'character', characterId, { view_type: viewType, model: model.display_name });
-  ok(res, { task_id: task.id, model: model.display_name, reference_count: Math.min(existing.length, 3) });
+  col<CharacterView>('character_views').update(viewRecord.id, { task_id: task.id });
+  audit(actorOf(req), 'generate_view', 'character', characterId, {
+    view_type: viewType,
+    model: model.display_name,
+    regenerate: Boolean(currentView?.media_id),
+  });
+  ok(res, {
+    task_id: task.id,
+    view_id: viewRecord.id,
+    model: model.display_name,
+    reference_count: uniqueRefs.length,
+  });
 }));
 
 /**
- * AI 生成表情图：同一人物的脸部表情特写。
- * 参考图取角色主参考图（正面头像优先），保证人物一致性；模型走项目绑定。
+ * 组装「纯脸部特写」表情生成提示词：
+ * 严格约束仅输出脸部/头部近景特写（禁止全身/半身/多余肢体），
+ * 并清晰区分「图1=角色脸部基准主图（锁定身份画风）」与「后续参考图=目标表情神态参考」。
+ */
+export function buildFaceExpressionPrompt(opts: {
+  characterName: string;
+  label: string;
+  detailPrompt?: string;
+  hasExpressionRefs: boolean;
+}): { prompt: string; defaultNegative: string } {
+  const parts: string[] = [
+    `仅生成角色「${opts.characterName}」的纯脸部特写镜头（extreme close-up headshot, face only, filling 80% of the frame, head and face only）。`,
+    `第一张参考图是角色脸部基准主图：必须严格锁定图1角色的脸型、五官结构、皮肤/材质质感、配色与画风，只改变面部表情。`,
+  ];
+  if (opts.hasExpressionRefs) {
+    parts.push(
+      `其余参考图仅作为「表情与神态参考」：请借鉴其眉眼角度、眼神、嘴型张合与情绪张力，将其精准迁移到图1角色的脸上，绝不要改变图1角色的外貌特征与画风。`,
+    );
+  }
+  parts.push(`目标表情：${opts.label}。`);
+  if (opts.detailPrompt?.trim()) {
+    parts.push(`表情详细设计要求：${opts.detailPrompt.trim()}。`);
+  }
+  parts.push(
+    `构图硬要求：正面或微侧脸部近景特写，画面只包含头部与脸部，禁止出现全身、上半身、躯干、手臂、腿部或多余人物，纯净简洁背景，均匀柔光，高细节。`,
+  );
+  return {
+    prompt: parts.join('\n'),
+    defaultNegative: 'full body, half body, torso, arms, hands, legs, feet, wide shot, distant view, multiple characters, deformed face, text, watermark',
+  };
+}
+
+/**
+ * AI 生成脸部表情图：
+ * - 角色本体仅锚定单张「脸部基准主图」（优先 character.face_anchor_media_id，其次角色主图 front_portrait/primaryView），绝不混入全身图。
+ * - 可选结合 1~4 张「表情参考图」与详细表情设计提示词，支持选择生图模型与原地调整重生成。
  */
 entityRouter.post('/characters/:id/expressions/generate', h(async (req, res) => {
   const characterId = parseId(req);
   const character = col<Character>('characters').get(characterId);
   if (!character) throw new HttpError(404, '角色不存在');
-  const body = req.body as { label?: string; prompt?: string; view_type?: CharacterViewType };
+  const body = (req.body ?? {}) as {
+    label?: string;
+    prompt?: string;
+    negative_prompt?: string;
+    model_id?: string;
+    face_anchor_media_id?: string;
+    expression_reference_media_ids?: string[];
+    expression_id?: string;
+    width?: number;
+    height?: number;
+    seed?: number;
+  };
   const label = body.label?.trim();
   if (!label) throw new HttpError(400, '表情标签必填');
-  const { routeModelForProject } = await import('../services/models/registry.js');
-  const model = routeModelForProject('image_gen', character.project_id ?? null);
+
+  const { getModel, routeModelForProject } = await import('../services/models/registry.js');
+  const explicit = body.model_id ? getModel(body.model_id) : undefined;
+  const model = (explicit && explicit.enabled && (explicit.capability === 'image_gen' || explicit.capability === 'image_edit'))
+    ? explicit
+    : routeModelForProject('image_gen', character.project_id ?? null);
   if (!model) throw new HttpError(400, '没有可用的图像生成模型，请在模型管理中启用 image_gen 能力');
-  const refs = referenceMediaIds(characterId);
-  if (!refs.length) throw new HttpError(400, '请先上传至少一张角色参考图（正面头像最佳），AI 生成表情需要以人物为锚点');
-  const prompt = body.prompt?.trim()
-    || `同一人物（${identityPromptOf(character)}），面部特写表情：${label}。保持完全一致的脸型、五官、发型、服装、年龄与画风，正面视角，纯净背景，均匀柔光，高细节。`;
+
+  // 严格只取单张「脸部基准主图」作为角色锚点（优先手动截取的脸部主图 > 主参考图 > 正面头像 > 首个可用视角）
+  const candidateAnchor = body.face_anchor_media_id
+    || character.face_anchor_media_id
+    || primaryView(characterId)?.media_id
+    || readyViews(characterId).find((v) => v.view_type === 'front_portrait')?.media_id
+    || readyViews(characterId)[0]?.media_id;
+  if (!candidateAnchor || !getMedia(candidateAnchor)) {
+    throw new HttpError(400, '请先上传角色主图或从多视角图截取脸部基准主图，AI 生成脸部表情需要以主图脸部为锚点');
+  }
+
+  // 用户的表情参考图（去重且不与脸部锚点重复）
+  const exprRefs = [...new Set((body.expression_reference_media_ids ?? []).filter((id) => {
+    if (!id || id === candidateAnchor) return false;
+    const m = getMedia(id);
+    return Boolean(m && m.media_type === 'image');
+  }))];
+
+  const allRefs = [candidateAnchor, ...exprRefs];
+  const built = buildFaceExpressionPrompt({
+    characterName: character.name,
+    label,
+    detailPrompt: body.prompt,
+    hasExpressionRefs: exprRefs.length > 0,
+  });
+  const negativePrompt = [built.defaultNegative, body.negative_prompt?.trim()].filter(Boolean).join(', ');
+
   const task = submitTask({
     task_type: 'character.expression.generate',
     queue: 'GPU-IMAGE',
-    input: { character_id: characterId, label, prompt, model_id: model.id, reference_media_ids: refs.slice(0, 3) },
+    input: {
+      character_id: characterId,
+      expression_id: body.expression_id || undefined,
+      label,
+      prompt: built.prompt,
+      user_prompt: body.prompt?.trim() || undefined,
+      negative_prompt: negativePrompt,
+      model_id: model.id,
+      face_anchor_media_id: candidateAnchor,
+      expression_reference_media_ids: exprRefs,
+      reference_media_ids: allRefs,
+      width: body.width ?? 1024,
+      height: body.height ?? 1024,
+      seed: body.seed,
+    },
     project_id: character.project_id ?? null,
     model_id: model.id,
   });
-  audit(actorOf(req), 'generate_expression', 'character', characterId, { label, model: model.display_name });
-  ok(res, { task_id: task.id, model: model.display_name, reference_count: Math.min(refs.length, 3) });
+  audit(actorOf(req), 'generate_expression', 'character', characterId, {
+    label,
+    model: model.display_name,
+    face_anchor: candidateAnchor,
+    expression_refs: exprRefs.length,
+    regenerate: Boolean(body.expression_id),
+  });
+  ok(res, {
+    task_id: task.id,
+    model: model.display_name,
+    face_anchor_media_id: candidateAnchor,
+    reference_count: allRefs.length,
+  });
 }));
 
 /**
- * AI 生成动作视频：以角色的多视角参考图为主体，图生图产出动作姿态首帧，再以该帧生成视频。
- * 图像是输入主体，动作文本只描述运动语义（不靠纯文本生成）。
- * 模型走项目绑定，时长受模型上限约束。
+ * 组装结合「多视角照片 + 表情图片」的角色动作视频提示词。
+ * 明确区分视角图（锁定角色全身结构、服装与多角度一致性）与表情图（锁定动作过程中的脸部神态与表情）。
+ */
+export function buildCharacterActionPrompt(opts: {
+  characterName: string;
+  label: string;
+  detailPrompt?: string;
+  viewLabels: string[];
+  expressionLabels: string[];
+}): { videoPrompt: string; poseFramePrompt: string } {
+  const viewDesc = opts.viewLabels.length ? `已提供角色视角参考图（${opts.viewLabels.join('、')}）` : '已提供角色参考图';
+  const exprDesc = opts.expressionLabels.length
+    ? `并融合角色表情参考图（${opts.expressionLabels.join('、')}），动作过程中人物面部必须准确呈现这些表情神态`
+    : '';
+  const detail = opts.detailPrompt?.trim() ? `动作编排与细节：${opts.detailPrompt.trim()}。` : '';
+
+  const videoPrompt = [
+    `同一角色「${opts.characterName}」表演动作：${opts.label}。`,
+    `${viewDesc}${exprDesc ? `，${exprDesc}` : ''}。`,
+    detail,
+    `严格保持各参考图中的角色脸型、五官、发型、体型、服装配色与画风前后一致，动作连贯自然，肢体协调，固定或平稳机位，人物主体完整入镜。`,
+  ].filter(Boolean).join('\n');
+
+  const poseFramePrompt = [
+    `同一角色「${opts.characterName}」的动作起势姿态首帧图，动作：${opts.label}。`,
+    `${viewDesc}用于严格锁定全身结构、服装与画风；${opts.expressionLabels.length ? `表情参考图（${opts.expressionLabels.join('、')}）用于精准呈现角色脸部表情与五官神态。` : ''}`,
+    detail,
+    `人物完整入镜，姿态动感自然，构图清晰，纯净简洁背景，均匀柔光，高细节。`,
+  ].filter(Boolean).join('\n');
+
+  return { videoPrompt, poseFramePrompt };
+}
+
+/**
+ * AI 生成动作视频（重构版）：
+ * 支持自由勾选角色的「多个视图照片」+「多个表情图片」，选择视频模型（及姿态首帧生图模型）、时长、画幅与首帧策略；
+ * 支持传入 action_id 原地调整重生成，不产生重复记录。
  */
 entityRouter.post('/characters/:id/actions/generate', h(async (req, res) => {
   const characterId = parseId(req);
   const character = col<Character>('characters').get(characterId);
   if (!character) throw new HttpError(404, '角色不存在');
-  const body = req.body as { label?: string; prompt?: string; duration?: number };
+  const body = (req.body ?? {}) as {
+    label?: string;
+    prompt?: string;
+    negative_prompt?: string;
+    duration?: number;
+    aspect_ratio?: string;
+    model_id?: string;
+    image_model_id?: string;
+    view_ids?: string[];
+    expression_ids?: string[];
+    first_frame_mode?: 'auto_pose' | 'direct_view' | 'custom_image';
+    first_frame_media_id?: string;
+    last_frame_media_id?: string;
+    extra_reference_media_ids?: string[];
+    action_id?: string;
+  };
   const label = body.label?.trim();
   if (!label) throw new HttpError(400, '动作标签必填');
+
   const { resolveVideoModelForProject, alignDurationToModel } = await import('../services/models/registry.js');
-  const model = resolveVideoModelForProject(character.project_id ?? null);
-  // 全部就绪视角图都作为生成输入（多视角一致性），全身图优先作为首帧候选
-  const ready = readyViews(characterId);
-  const referenceIds = referenceMediaIds(characterId);
-  const fullBody = ready.find((v) => v.view_type === 'full_body');
-  const anchor = fullBody?.media_id ?? primaryView(characterId)?.media_id ?? referenceIds[0];
-  if (!anchor) throw new HttpError(400, '请先上传角色参考图（正面头像 / 全身图最佳），AI 生成动作视频需要以角色视角图为输入');
+  const model = resolveVideoModelForProject(character.project_id ?? null, body.model_id || undefined);
+
+  // 1) 解析选中的角色视角照片（未显式传 view_ids 时默认使用该角色全部就绪视角）
+  const allReadyViews = readyViews(characterId);
+  const selectedViews = body.view_ids !== undefined
+    ? allReadyViews.filter((v) => body.view_ids!.includes(v.id))
+    : allReadyViews;
+  const viewMediaIds = selectedViews.map((v) => v.media_id).filter((id): id is string => Boolean(id));
+  const viewLabels = selectedViews.map((v) => v.label || VIEW_TYPES.find((t) => t.key === v.view_type)?.label || v.view_type);
+
+  // 2) 解析选中的角色表情图片
+  const allExprs = listExpressions(characterId);
+  const selectedExprs = (body.expression_ids ?? []).length
+    ? allExprs.filter((e) => body.expression_ids!.includes(e.id) && e.media_id && getMedia(e.media_id))
+    : [];
+  const exprMediaIds = selectedExprs.map((e) => e.media_id);
+  const exprLabels = selectedExprs.map((e) => e.label);
+
+  // 3) 额外参考图
+  const extraRefs = (body.extra_reference_media_ids ?? []).filter((id) => {
+    const m = getMedia(id);
+    return Boolean(m && m.media_type === 'image');
+  });
+
+  // 合并视觉参考图：视角图在前（锁定体型/多角度/服装），表情图在后（锁定脸部神态）
+  const allReferenceMediaIds = [...new Set([...viewMediaIds, ...exprMediaIds, ...extraRefs])];
+  if (!allReferenceMediaIds.length) {
+    throw new HttpError(400, '请至少选择一张角色视角照片或表情图片作为动作视频的视觉输入');
+  }
+
+  // 4) 首帧锚点：优先用户显式指定 > 选中视角中的全身图 > 选中视角中的主图 > 首个选中视角 > 首个表情图
+  const fullBodyView = selectedViews.find((v) => v.view_type === 'full_body');
+  const primarySelected = selectedViews.find((v) => v.is_primary) ?? selectedViews.find((v) => v.view_type === 'front_portrait');
+  const explicitFirst = body.first_frame_media_id && getMedia(body.first_frame_media_id) ? body.first_frame_media_id : undefined;
+  const fallbackAnchor = explicitFirst ?? fullBodyView?.media_id ?? primarySelected?.media_id ?? allReferenceMediaIds[0];
+
+  const firstFrameMode = body.first_frame_mode ?? 'auto_pose';
+  const lastFrameId = body.last_frame_media_id && getMedia(body.last_frame_media_id) ? body.last_frame_media_id : undefined;
+
   let duration = body.duration ?? 4;
   try {
     duration = alignDurationToModel(model, duration).durationSec;
   } catch {
-    duration = Math.min(4, model.limits?.max_duration ?? 4);
+    duration = Math.min(duration, model.limits?.max_duration ?? 4);
   }
-  const prompt = body.prompt?.trim()
-    || `同一人物（${identityPromptOf(character)}）完成动作：${label}。严格保持各参考图中的脸型、五官、发型、服装、年龄与画风一致，固定机位，人物完整入镜。`;
+
+  const aspectRatio = body.aspect_ratio || '9:16';
+  const built = buildCharacterActionPrompt({
+    characterName: character.name,
+    label,
+    detailPrompt: body.prompt,
+    viewLabels,
+    expressionLabels: exprLabels,
+  });
+
   const task = submitTask({
     task_type: 'character.action.generate',
     queue: 'GPU-VIDEO',
     input: {
       character_id: characterId,
+      action_id: body.action_id || undefined,
       label,
-      prompt,
+      prompt: built.videoPrompt,
+      pose_frame_prompt: built.poseFramePrompt,
+      user_prompt: body.prompt?.trim() || undefined,
+      negative_prompt: body.negative_prompt?.trim() || undefined,
       duration,
-      fps: 12,
-      // 降级首帧（当无法生成动作姿态图时直接使用）
-      base_image_media_id: anchor,
-      // 多视角参考图：动作姿态首帧与视频都以此为输入主体
-      reference_media_ids: referenceIds,
-      identity_reference_media_ids: referenceIds,
+      fps: model.limits?.fps ? Math.min(24, model.limits.fps) : 12,
+      aspect_ratio: aspectRatio,
+      first_frame_mode: firstFrameMode,
+      base_image_media_id: fallbackAnchor,
+      last_frame_media_id: lastFrameId,
+      view_ids: selectedViews.map((v) => v.id),
+      expression_ids: selectedExprs.map((e) => e.id),
+      expression_labels: exprLabels,
+      reference_media_ids: allReferenceMediaIds,
+      identity_reference_media_ids: allReferenceMediaIds,
       model_id: model.id,
+      image_model_id: body.image_model_id || undefined,
     },
     project_id: character.project_id ?? null,
     model_id: model.id,
   });
-  audit(actorOf(req), 'generate_action', 'character', characterId, { label, model: model.display_name });
-  ok(res, { task_id: task.id, model: model.display_name, duration });
+
+  audit(actorOf(req), 'generate_action', 'character', characterId, {
+    label,
+    model: model.display_name,
+    views: selectedViews.length,
+    expressions: selectedExprs.length,
+    first_frame_mode: firstFrameMode,
+    regenerate: Boolean(body.action_id),
+  });
+  ok(res, {
+    task_id: task.id,
+    model: model.display_name,
+    duration,
+    view_count: selectedViews.length,
+    expression_count: selectedExprs.length,
+  });
 }));
 
 // ---- 角色导入解析（图片/视频抽取人物候选） ----
@@ -719,7 +1120,7 @@ entityRouter.get('/scenes', h(async (req, res) => {
 }));
 
 entityRouter.post('/scenes', h(async (req, res) => {
-  const body = req.body as Partial<Scene> & { template?: 'room' | 'office' | 'street' };
+  const body = req.body as Partial<Scene> & { template?: 'empty' | 'room' | 'office' | 'street' };
   if (!body.name) throw new HttpError(400, '场景名称必填');
   const ws = col<Workspace>('workspaces').all()[0];
   const scene = col<Scene>('scenes').insert({
@@ -734,14 +1135,15 @@ entityRouter.post('/scenes', h(async (req, res) => {
   } as unknown as Scene);
   let graph: SceneGraph;
   switch (body.template) {
+    case 'empty': graph = emptyScene(); break;
     case 'street': graph = streetTemplate(); break;
     case 'room': graph = roomTemplate(); break;
     default: graph = officeTemplate();
   }
-  const version = createSceneVersion(scene.id, graph, '初始模板');
-  col<Scene>('scenes').update(scene.id, { active_version_id: version.id });
+  const version = createSceneVersion(scene.id, graph, body.template === 'empty' ? '空白场景' : '初始模板');
+  const versioned = col<Scene>('scenes').update(scene.id, { active_version_id: version.id });
   audit(actorOf(req), 'create', 'scene', scene.id);
-  ok(res, scene);
+  ok(res, versioned);
 }));
 
 entityRouter.get('/scenes/:id', h(async (req, res) => {
@@ -779,12 +1181,36 @@ entityRouter.get('/scenes/:id/versions', h(async (req, res) => {
 
 entityRouter.post('/scenes/:id/versions', h(async (req, res) => {
   const id = parseId(req);
-  const body = req.body as { scene_graph_json: SceneGraph; change_note?: string };
-  if (!body.scene_graph_json?.objects) throw new HttpError(400, '缺少 scene_graph_json');
-  const version = createSceneVersion(id, body.scene_graph_json, body.change_note ?? '编辑器保存');
+  if (!col<Scene>('scenes').get(id)) throw new HttpError(404, '场景不存在');
+  const body = req.body as { scene_graph_json?: unknown; change_note?: string; base_version_id?: string };
+  if (!isSceneGraph(body?.scene_graph_json)) throw new HttpError(422, '场景数据格式无效或参数超出范围');
+  const base = body.base_version_id ? col<SceneVersion>('scene_versions').get(body.base_version_id) : undefined;
+  if (body.base_version_id && base?.scene_id !== id) throw new HttpError(404, '场景版本不存在');
+  const version = createSceneVersion(id, body.scene_graph_json, body.change_note ?? '编辑器保存', base?.reference_media_ids);
   col<Scene>('scenes').update(id, { active_version_id: version.id });
   audit(actorOf(req), 'save_version', 'scene', id, { version: version.version });
   ok(res, version);
+}));
+
+entityRouter.post('/scenes/:id/generate', h(async (req, res) => {
+  const id = parseId(req);
+  const scene = col<Scene>('scenes').get(id);
+  if (!scene) throw new HttpError(404, '场景不存在');
+  const body = req.body as { instruction?: unknown; model_id?: unknown; scene_graph_json?: unknown };
+  const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
+  if (!instruction || instruction.length > 2000) throw new HttpError(400, '请输入 1–2000 字的场景描述');
+  const selection = typeof body.model_id === 'string' ? getSceneTextModel(body.model_id) : undefined;
+  if (!selection) throw new HttpError(400, '请选择已启用的纯文本或多模态模型');
+  if (!isSceneGraph(body.scene_graph_json)) throw new HttpError(422, '场景数据格式无效或参数超出范围');
+  const task = submitTask({
+    task_type: 'scene.generate',
+    project_id: scene.project_id,
+    model_id: selection.model.id,
+    provider_id: selection.provider.id,
+    max_retries: 0,
+    input: { scene_id: id, instruction, scene_graph_json: body.scene_graph_json },
+  });
+  ok(res, { task_id: task.id });
 }));
 
 // ---- 白模视图渲染（Clay 结构图 + AI 风格化，回链 SceneVersion + Camera） ----
@@ -804,6 +1230,121 @@ entityRouter.post('/scenes/:id/render_view', h(async (req, res) => {
   ok(res, { task_id: task.id });
 }));
 
+interface SceneViewCapture {
+  camera: CameraPreset;
+  imageDataUrl: string;
+  width: number;
+  height: number;
+}
+
+const SCENE_VIEW_CAPTURE_MAX_BYTES = 8 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function parseSceneViewCapture(imageDataUrl: unknown, cameraValue: unknown): SceneViewCapture {
+  if (typeof imageDataUrl !== 'string' || imageDataUrl.length > SCENE_VIEW_CAPTURE_MAX_BYTES * 4 / 3 + 64) {
+    throw new HttpError(400, '当前视口截图无效或超出大小限制');
+  }
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/]*={0,2})$/.exec(imageDataUrl);
+  if (!match) throw new HttpError(400, '当前视口截图必须为 PNG 图片');
+
+  const image = Buffer.from(match[1], 'base64');
+  if (image.length < 24 || image.length > SCENE_VIEW_CAPTURE_MAX_BYTES
+    || image.toString('base64') !== match[1]
+    || !image.subarray(0, 8).equals(PNG_SIGNATURE)
+    || image.toString('ascii', 12, 16) !== 'IHDR') {
+    throw new HttpError(400, '当前视口截图无效或超出大小限制');
+  }
+  const width = image.readUInt32BE(16);
+  const height = image.readUInt32BE(20);
+  if (!width || !height || width > 1280 || height > 1280) {
+    throw new HttpError(400, '当前视口截图尺寸无效');
+  }
+
+  if (!cameraValue || typeof cameraValue !== 'object') throw new HttpError(400, '当前视口相机参数无效');
+  const data = cameraValue as Record<string, unknown>;
+  const readVector = (value: unknown): [number, number, number] | undefined => {
+    if (!Array.isArray(value) || value.length !== 3
+      || !value.every((axis) => typeof axis === 'number' && Number.isFinite(axis) && Math.abs(axis) <= 10_000)) return undefined;
+    return [value[0], value[1], value[2]];
+  };
+  const position = readVector(data['position']);
+  const target = readVector(data['target']);
+  const fov = data['fov'];
+  if (data['id'] !== 'current_view' || data['name'] !== '当前视角' || !position || !target
+    || typeof fov !== 'number' || !Number.isFinite(fov) || fov <= 0 || fov >= 180) {
+    throw new HttpError(400, '当前视口相机参数无效');
+  }
+
+  return {
+    camera: { id: 'current_view', name: '当前视角', position, target, fov },
+    imageDataUrl,
+    width,
+    height,
+  };
+}
+
+entityRouter.post('/scenes/:id/effect-references', h(async (req, res) => {
+  const id = parseId(req);
+  const scene = col<Scene>('scenes').get(id);
+  if (!scene) throw new HttpError(404, '场景不存在');
+  const body = req.body as {
+    version_id?: unknown; camera_id?: unknown; camera?: unknown; reference_image_data_url?: unknown;
+    model_id?: unknown; prompt?: unknown;
+  };
+  const versionId = typeof body.version_id === 'string' ? body.version_id : '';
+  const version = col<SceneVersion>('scene_versions').get(versionId);
+  if (!version || version.scene_id !== id) throw new HttpError(404, '场景版本不存在');
+  if (!version.scene_graph_json.objects.length) throw new HttpError(400, '请先生成或搭建 3D 场景');
+  const capture = body.reference_image_data_url === undefined
+    ? undefined
+    : parseSceneViewCapture(body.reference_image_data_url, body.camera);
+  const cameraId = capture?.camera.id ?? (typeof body.camera_id === 'string' ? body.camera_id : '');
+  const camera = capture?.camera ?? version.scene_graph_json.cameras.find((item) => item.id === cameraId);
+  if (!camera) throw new HttpError(400, '请选择场景相机或提供当前视口截图');
+  const requestedModelId = typeof body.model_id === 'string' ? body.model_id : undefined;
+  const model = requestedModelId
+    ? getModel(requestedModelId)
+    : routeModelForProject('image_gen', scene.project_id);
+  if (!model?.enabled || model.capability !== 'image_gen') throw new HttpError(400, '请选择已启用的图片生成模型');
+  const provider = getProvider(model.provider_id);
+  if (!provider?.enabled || provider.provider_type === 'mock') throw new HttpError(400, '所选图片模型的服务商不可用');
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length > 1000) throw new HttpError(400, '效果描述最多 1000 字');
+  const task = submitTask({
+    task_type: 'scene.effect_reference',
+    queue: 'GPU-IMAGE',
+    project_id: scene.project_id,
+    model_id: model.id,
+    provider_id: provider.id,
+    max_retries: 0,
+    input: {
+      scene_id: id, version_id: version.id, camera_id: cameraId, camera, model_id: model.id, prompt,
+      reference_image_data_url: capture?.imageDataUrl, width: capture?.width, height: capture?.height,
+    },
+  });
+  audit(actorOf(req), 'generate_effect_reference', 'scene', id, { version_id: version.id, camera_id: cameraId, model_id: model.id });
+  ok(res, { task_id: task.id });
+}));
+
+entityRouter.delete('/scenes/:id/versions/:versionId/effect-references/:mediaId', h(async (req, res) => {
+  const id = parseId(req);
+  const scene = col<Scene>('scenes').get(id);
+  if (!scene) throw new HttpError(404, '场景不存在');
+  const version = col<SceneVersion>('scene_versions').get(String(req.params.versionId));
+  if (!version || version.scene_id !== id) throw new HttpError(404, '场景版本不存在');
+  const mediaId = String(req.params.mediaId);
+  const media = col('media_assets').get(mediaId);
+  if (!version.reference_media_ids.includes(mediaId)
+    || media?.provenance?.params?.['role'] !== 'scene_effect_reference') {
+    throw new HttpError(404, '场景效果参考图不存在');
+  }
+  const updated = col<SceneVersion>('scene_versions').update(version.id, {
+    reference_media_ids: version.reference_media_ids.filter((referenceId) => referenceId !== mediaId),
+  });
+  audit(actorOf(req), 'remove_effect_reference', 'scene', id, { version_id: version.id, media_id: mediaId });
+  ok(res, updated);
+}));
+
 // ---- 自然语言操作：先预览后应用（PRD 4.3 / 5.2） ----
 entityRouter.post('/scenes/:id/operations/preview', h(async (req, res) => {
   const id = parseId(req);
@@ -811,9 +1352,10 @@ entityRouter.post('/scenes/:id/operations/preview', h(async (req, res) => {
   const scene = col<Scene>('scenes').get(id);
   if (!scene) throw new HttpError(404, '场景不存在');
   const version = body.version_id
-    ? col<SceneVersion>('scene_versions').get(body.version_id)!
+    ? col<SceneVersion>('scene_versions').get(body.version_id)
     : col<SceneVersion>('scene_versions').get(scene.active_version_id!);
   if (!version) throw new HttpError(400, '场景没有可编辑版本');
+  if (version.scene_id !== id) throw new HttpError(404, '场景版本不存在');
 
   let ops = body.operations;
   let llmNote: string | undefined;
@@ -838,9 +1380,10 @@ entityRouter.post('/scenes/:id/operations/apply', h(async (req, res) => {
   const scene = col<Scene>('scenes').get(id);
   if (!scene) throw new HttpError(404, '场景不存在');
   const baseVersion = body.base_version_id
-    ? col<SceneVersion>('scene_versions').get(body.base_version_id)!
+    ? col<SceneVersion>('scene_versions').get(body.base_version_id)
     : col<SceneVersion>('scene_versions').get(scene.active_version_id!);
   if (!baseVersion) throw new HttpError(400, '缺少基础版本');
+  if (baseVersion.scene_id !== id) throw new HttpError(404, '场景版本不存在');
   const preview = previewOperations(baseVersion.scene_graph_json, body.operations);
   if (!preview.valid) throw new HttpError(422, `操作校验失败：${preview.errors.join('；')}`);
   const newVersion = applyOperations(id, baseVersion, body.operations, body.change_note ?? '应用场景操作');

@@ -98,7 +98,7 @@ test('ComfyUI 模板注入：时长→帧数、prompt/seed/尺寸/首尾帧', ()
     n1: { class_type: 'CLIPTextEncode', inputs: { text: '{{prompt}}', negative: '{{negative_prompt}}' } },
     n2: { class_type: 'EmptyLatentImage', inputs: { width: '{{width}}', height: '{{height}}', batch_size: 1 } },
     n3: { class_type: 'KSampler', inputs: { seed: '{{seed}}', steps: 20 } },
-    n4: { class_type: 'VHS_VideoCombine', inputs: { frame_load_cap: '{{frames}}', fps: '{{fps}}', first: '{{first_frame}}', last: '{{last_frame}}' } },
+    n4: { class_type: 'VHS_VideoCombine', inputs: { frame_load_cap: '{{frames}}', fps: '{{fps}}', first: '{{first_frame}}', last: '{{last_frame}}', refs: '{{reference_images}}' } },
   };
   const out = applyTemplate(template, {
     prompt: '镜头提示词',
@@ -110,6 +110,7 @@ test('ComfyUI 模板注入：时长→帧数、prompt/seed/尺寸/首尾帧', ()
     fps: 24,
     first_frame: 'media_first',
     last_frame: 'media_last',
+    reference_images: ['reference_a', 'reference_b'],
   });
   assert.equal(out.n1.inputs!.text, '镜头提示词');
   assert.equal(out.n1.inputs!.negative, '负面');
@@ -119,6 +120,7 @@ test('ComfyUI 模板注入：时长→帧数、prompt/seed/尺寸/首尾帧', ()
   assert.equal(out.n4.inputs!.fps, 24);
   assert.equal(out.n4.inputs!.first, 'media_first');
   assert.equal(out.n4.inputs!.last, 'media_last');
+  assert.deepEqual(out.n4.inputs!.refs, ['reference_a', 'reference_b']);
   // 未提供的占位符替换为空串
   const out2 = applyTemplate({ x: { inputs: { a: '{{last_frame}}' } } }, {
     prompt: 'p', seed: 1, width: 1, height: 1, frames: 1, fps: 1,
@@ -181,6 +183,20 @@ test('视频提交体：无首尾帧时不带 image 字段', () => {
   }, videoModel);
   assert.equal('image' in body, false);
   assert.equal('last_frame' in body, false);
+});
+
+test('视频修改提交体：映射源视频和额外参考图片', () => {
+  const configuredModel = {
+    ...videoModel,
+    video_config: { video_field: 'source_clip', reference_images_field: 'image_references' },
+  } as ModelConfig;
+  const body = buildVideoSubmitBody({
+    prompt: '改成慢动作', duration_sec: 4, fps: 24, width: 960, height: 540,
+    source_video_media_id: 'source_video', reference_image_media_ids: ['ref_1', 'ref_2'],
+    model_id: 'm1', provider_id: 'p1',
+  }, configuredModel);
+  assert.equal(body.source_clip, 'source_video');
+  assert.deepEqual(body.image_references, ['ref_1', 'ref_2']);
 });
 
 test('视频状态判定与产物提取', () => {

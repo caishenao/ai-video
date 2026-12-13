@@ -14,6 +14,7 @@ import { submitTask } from '../services/tasks/taskEngine.js';
 import { actorOf, audit, h, HttpError, listQuery, ok, parseId } from './helpers.js';
 import type {
   DirectorPipeline,
+  GenerationTask,
   ProductionProfile,
   Project,
   Script,
@@ -30,7 +31,10 @@ import {
   resolveScriptBudget,
   type ResolvedProfile,
 } from '../services/director/productionProfile.js';
-import { routeModel } from '../services/models/registry.js';
+import { resolveVideoModelForProject, routeModelForProject, validateModelBindings } from '../services/models/registry.js';
+import { assembleScriptTimeline, listScriptShots, prepareTimelineAssembly, shotVideoCandidates } from '../services/director/timelineAssembly.js';
+import { screenplayDurationLimits } from '../services/director/screenplay.js';
+import { getMedia } from '../services/media/mediaService.js';
 
 export const directorFlowRouter = Router();
 
@@ -98,6 +102,8 @@ directorFlowRouter.get('/production-profiles/resolve', h(async (req, res) => {
   ok(res, {
     profile,
     model: resolved.model,
+    default_video_model_id: routeModelForProject('video_gen', projectId)?.id,
+    default_text_model_id: routeModelForProject('text', projectId)?.id,
     effective_max_shot_duration_sec: resolved.effectiveMaxShotDurationSec,
     effective_min_shot_duration_sec: resolved.effectiveMinShotDurationSec,
     avg_shot_duration_sec: resolved.avgShotDurationSec,
@@ -117,11 +123,35 @@ directorFlowRouter.post('/scripts/:id/generate_shots', h(async (req, res) => {
   const scriptId = parseId(req);
   const script = col<Script>('scripts').get(scriptId);
   if (!script) throw new HttpError(404, '剧本不存在');
-  const body = req.body as { profile_id?: string; mode?: 'replace' | 'append'; count?: number };
+  const body = req.body as { profile_id?: string; mode?: 'replace' | 'append'; count?: number; screenplay?: boolean; text_model_id?: string; video_model_id?: string };
   const profile = body.profile_id
     ? profileStore().get(body.profile_id)
     : (findProfile(script.project_id, scriptId) ?? ensureProfile(script.project_id, scriptId));
   if (!profile) throw new HttpError(404, '生产配置不存在');
+
+  if (body.screenplay === true) {
+    if (profile.project_id !== script.project_id || (profile.script_id && profile.script_id !== script.id)) {
+      throw new HttpError(400, '生产配置不属于当前剧本');
+    }
+    if (!script.content_text?.trim()) throw new HttpError(400, '请先填写并保存剧本正文');
+    let model;
+    try {
+      validateModelBindings({ text: body.text_model_id, video_gen: body.video_model_id });
+      model = resolveVideoModelForProject(script.project_id, body.video_model_id || profile.video_model_id || undefined);
+      screenplayDurationLimits(model, profile.max_shot_duration_sec);
+    } catch (err) { throw new HttpError(400, (err as Error).message); }
+    const task = submitTask({
+      task_type: 'director.generate_shots', queue: 'GPU-VISION', project_id: script.project_id,
+      input: {
+        script_id: script.id, screenplay_version: script.version, profile,
+        video_model_id: model.id, text_model_id: body.text_model_id || profile.text_model_id,
+      },
+      idempotency_key: `screenplay-shots:${script.id}`, max_retries: 0,
+    });
+    audit(actorOf(req), 'generate_shots', 'script', script.id, { profile: profile.id });
+    ok(res, { task_id: task.id, profile_id: profile.id });
+    return;
+  }
 
   const scenes = col<StoryScene>('story_scenes').find((s) => s.script_id === scriptId);
   if (!scenes.length) throw new HttpError(400, '剧本还没有场次，无法生成分镜');
@@ -212,9 +242,8 @@ directorFlowRouter.post('/shots/batch-video', h(async (req, res) => {
   // 提交前做能力校验（超限直接拒绝，不静默截断）；模型路由：显式指定 > 项目绑定 > 全局默认
   const { resolveVideoModelForProject, alignDurationToModel, assertVideoCapability } = await import('../services/models/registry.js');
   const model = resolveVideoModelForProject(shots[0].project_id, body.model_id);
-  const fps = shots[0].fps || 24;
   for (const s of shots) {
-    const sec = s.duration_frames / fps;
+    const sec = s.duration_frames / (s.fps || 24);
     try {
       const aligned = alignDurationToModel(model, sec);
       assertVideoCapability(model, { durationSec: aligned.durationSec });
@@ -238,6 +267,60 @@ directorFlowRouter.post('/shots/batch-video', h(async (req, res) => {
   ok(res, { task_id: task.id, shot_count: shots.length, model: model.display_name });
 }));
 
+// ==================== 剧本装配 ====================
+
+function getAssemblyContext(scriptId: string) {
+  const script = col<Script>('scripts').get(scriptId);
+  if (!script) throw new HttpError(404, '剧本不存在');
+  const project = col<Project>('projects').get(script.project_id);
+  if (!project) throw new HttpError(404, '项目不存在');
+  return { script, project };
+}
+
+directorFlowRouter.get('/scripts/:id/shot-list', h(async (req, res) => {
+  const { script, project } = getAssemblyContext(parseId(req));
+  const { scenes, shots } = listScriptShots(script);
+  const ids = new Set(shots.map((shot) => shot.id));
+  const candidates = shotVideoCandidates(project.id, [...ids]);
+  const tasks = col<GenerationTask>('generation_tasks').find((task) => task.task_type === 'video.generate'
+    && ids.has(String(task.input_snapshot.shot_id))).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const latest = new Map<string, GenerationTask>();
+  for (const task of tasks) {
+    const id = String(task.input_snapshot.shot_id);
+    if (!latest.has(id)) latest.set(id, task);
+  }
+  const split = col<GenerationTask>('generation_tasks').find((task) => task.idempotency_key === `screenplay-shots:${script.id}`
+    && ['Queued', 'Running'].includes(task.status))[0];
+  ok(res, {
+    scenes,
+    split_task_id: split?.id,
+    shots: shots.map((shot) => {
+      const task = latest.get(shot.id);
+      const videos = (candidates.get(shot.id) ?? []).flatMap((candidate) => {
+        const media = getMedia(candidate.media_id);
+        if (!media || media.media_type !== 'video' || media.workspace_id !== project.workspace_id) return [];
+        return [{ ...candidate, duration: media.duration ?? candidate.duration, storage_uri: media.storage_uri, created_at: media.created_at }];
+      });
+      return { ...shot, videos, video_task: task && { id: task.id, status: task.status, progress: task.progress, stage: task.stage, error: task.error } };
+    }),
+  });
+}));
+
+directorFlowRouter.get('/scripts/:id/timeline-assembly', h(async (req, res) => {
+  const { script, project } = getAssemblyContext(parseId(req));
+  ok(res, await prepareTimelineAssembly(script, project));
+}));
+
+directorFlowRouter.post('/scripts/:id/timeline-assembly', h(async (req, res) => {
+  const { script, project } = getAssemblyContext(parseId(req));
+  const body = (req.body ?? {}) as { preview_id?: string; allow_partial?: boolean };
+  if (typeof body.preview_id !== 'string' || !body.preview_id) throw new HttpError(400, '请先查看装配预览');
+  const preview = await prepareTimelineAssembly(script, project);
+  const { timeline, reused } = assembleScriptTimeline(preview, { previewId: body.preview_id, allowPartial: body.allow_partial === true });
+  if (!reused) audit(actorOf(req), 'assemble_timeline', 'timeline', timeline.id, { script_id: script.id, clips: preview.ready_count });
+  ok(res, { timeline_id: timeline.id, reused });
+}));
+
 // ==================== 一键流水线 ====================
 
 directorFlowRouter.post('/scripts/:id/pipeline', h(async (req, res) => {
@@ -250,14 +333,16 @@ directorFlowRouter.post('/scripts/:id/pipeline', h(async (req, res) => {
     shot_ids?: string[];
   };
   const stage = body.stage ?? 'shots';
+  if (body.shot_ids !== undefined && !Array.isArray(body.shot_ids)) throw new HttpError(400, 'shot_ids 应为镜头 ID 列表');
   const profile = body.profile_id
     ? profileStore().get(body.profile_id)
     : (findProfile(script.project_id, scriptId) ?? ensureProfile(script.project_id, scriptId));
   if (!profile) throw new HttpError(404, '生产配置不存在');
 
-  const shotIds = body.shot_ids?.length
-    ? body.shot_ids
-    : col<Shot>('shots').find((s) => s.project_id === script.project_id).sort((a, b) => a.order_no - b.order_no).map((s) => s.id);
+  const scriptShotIds = listScriptShots(script).shots.map((s) => s.id);
+  const requested = new Set(body.shot_ids);
+  const shotIds = requested.size ? scriptShotIds.filter((id) => requested.has(id)) : scriptShotIds;
+  if (requested.size && shotIds.length !== requested.size) throw new HttpError(400, '选中的镜头不属于当前剧本');
 
   const pipeline = pipelineStore().insert({
     id: newId('dpipe'),

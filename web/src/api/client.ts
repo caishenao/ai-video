@@ -50,9 +50,10 @@ export function subscribeTasks(onEvent: (ev: { type: string; scope?: string; dat
 }
 
 /** 上传文件 */
-export async function uploadFile(file: File): Promise<{ id: string; filename: string; media_type: string; url: string; width?: number; height?: number; duration?: number }> {
+export async function uploadFile(file: File, workspaceId?: string): Promise<{ id: string; filename: string; media_type: string; url: string; width?: number; height?: number; duration?: number }> {
   const fd = new FormData();
   fd.append('file', file);
+  if (workspaceId) fd.append('workspace_id', workspaceId);
   const res = await fetch('/api/v1/upload', { method: 'POST', body: fd });
   const json = await res.json();
   if (!json.success) throw new ApiError(res.status, json.error?.message ?? '上传失败');

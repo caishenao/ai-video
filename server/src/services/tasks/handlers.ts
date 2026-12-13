@@ -6,7 +6,8 @@ import { registerHandler } from './taskEngine.js';
 import { col } from '../../core/store.js';
 import { nowIso, newId } from '../../core/ids.js';
 import { hashString, mulberry32 } from '../media/png.js';
-import { resolveLLM } from '../models/registry.js';
+import { resolveLLM, resolveVideoModelForProject, resolveVisionLLM } from '../models/registry.js';
+import { writeScreenplay } from '../director/screenplay.js';
 import { assemblePrompt, genImage, genTts, genVideo, gen3dObject } from '../gen/genRuntime.js';
 import { renderSceneView } from '../media/generators.js';
 import {
@@ -23,11 +24,13 @@ import {
   writeSrtFile,
   ffmpegAvailable,
 } from '../media/mediaService.js';
-import { previewOperations, applyOperations } from '../scene/sceneOps.js';
+import { previewOperations, applyOperations, isSceneGraph } from '../scene/sceneOps.js';
+import { generateSceneDraft, getSceneTextModel, sceneTextAdapter } from '../scene/sceneDraft.js';
+import { sceneEffectReferenceIds } from '../scene/sceneReferences.js';
 import { executeGraph, graphStore, validateGraph } from '../dag/dag.js';
 import { runNode } from '../dag/nodeRunners.js';
 import type { NodeExecResult } from '../dag/dag.js';
-import type { Character, CharacterAction, CharacterExpression, CharacterLook, CharacterView, CharacterViewType, Shot, StoryboardTake, Scene, SceneVersion, Asset, Script, StoryScene, Timeline, VideoRepaintJob, CharacterIngestion, CharacterState, ProductionProfile } from '../../domain/types.js';
+import type { CameraPreset, Character, CharacterAction, CharacterExpression, CharacterLook, CharacterView, CharacterViewType, Shot, StoryboardTake, Scene, SceneVersion, Asset, Script, ScriptReference, StoryScene, Timeline, VideoRepaintJob, CharacterIngestion, CharacterState, ProductionProfile, Project } from '../../domain/types.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TMP_DIR } from '../../config.js';
@@ -75,15 +78,113 @@ function sceneOfShot(shot: Shot): { scene?: Scene; version?: SceneVersion } {
   return { scene, version };
 }
 
+async function sampleCharacterActionVideos(mediaIds: string[]): Promise<string[]> {
+  const dataUrls: string[] = [];
+  for (const id of [...new Set(mediaIds)].slice(0, 3)) {
+    const media = getMedia(id);
+    if (!media || media.media_type !== 'video') continue;
+    const frameDir = fs.mkdtempSync(path.join(TMP_DIR, 'shot_reference_'));
+    try {
+      const frames = await withMediaFile(media.storage_uri, (videoPath) => extractFrames(videoPath, frameDir, 1, 2));
+      for (const framePath of frames.slice(0, 2)) {
+        const image = await fs.promises.readFile(framePath);
+        dataUrls.push(`data:image/png;base64,${image.toString('base64')}`);
+      }
+    } catch {
+      // 可选动作参考视频不可用时，继续使用角色图和镜头提示词生成。
+    } finally {
+      await fs.promises.rm(frameDir, { recursive: true, force: true });
+    }
+  }
+  return dataUrls;
+}
+
 // ================= 剧本生成 =================
 
 export function registerAllHandlers(): void {
+  registerHandler('script.write', 'GPU-VISION', async (ctx, input) => {
+    const projectId = ctx.task.project_id;
+    if (!projectId) throw new Error('项目不存在');
+    const target = input.target === 'description' ? 'description' : 'body';
+    ctx.setProgress(20, target === 'description' ? '调用文本模型生成剧本描述' : '调用文本模型生成剧本正文');
+    const draft = await writeScreenplay({
+      projectId,
+      target,
+      title: String(input.title ?? ''),
+      description: String(input.description ?? ''),
+      brief: String(input.brief ?? ''),
+      text: String(input.content_text ?? ''),
+      references: (input.references as ScriptReference[] | undefined) ?? [],
+      textModelId: typeof input.text_model_id === 'string' ? input.text_model_id : undefined,
+    });
+    ctx.throwIfCancelled();
+    return draft;
+  });
+
+  registerHandler('director.animation_script.generate', 'GPU-VISION', async (ctx, input) => {
+    const shotId = String(input.shot_id ?? '');
+    const shot = col<Shot>('shots').get(shotId);
+    if (!shot) throw new Error('镜头不存在');
+    const mode = input.mode === 'scene' ? 'scene' : 'shot';
+    const sceneContext = sceneOfShot(shot);
+    if (mode === 'scene' && (!sceneContext.scene || !sceneContext.version)) throw new Error('关联场景缺少可用场景版本');
+    const { chars, assets } = getShotRefs(shot);
+    ctx.setProgress(15, '整理镜头、角色与场景上下文');
+    const { adapter, model } = await resolveLLM(
+      typeof input.text_model_id === 'string' ? input.text_model_id : undefined,
+      shot.project_id,
+    );
+    ctx.log(`使用模型：${model.display_name}`);
+    const context = {
+      title: shot.title,
+      duration_sec: shot.generation_duration_sec ?? shot.duration,
+      shot_language: shot.shot_language_json,
+      first_frame_prompt: shot.first_frame_prompt,
+      last_frame_prompt: shot.last_frame_prompt,
+      motion_prompt: shot.motion_prompt,
+      characters: chars.map(({ character, look, state, action }) => ({
+        name: character.name,
+        appearance: character.identity_profile?.stable_appearance,
+        look: look?.name,
+        emotion: state?.emotion,
+        action: state?.action ?? action?.label,
+      })),
+      assets,
+      scene: mode === 'scene' && sceneContext.scene && sceneContext.version ? {
+        name: sceneContext.scene.name,
+        description: sceneContext.scene.description,
+        scene_graph: {
+          unit: sceneContext.version.scene_graph_json.unit,
+          background: sceneContext.version.scene_graph_json.background,
+          objects: sceneContext.version.scene_graph_json.objects.slice(0, 120),
+          cameras: sceneContext.version.scene_graph_json.cameras,
+        },
+      } : undefined,
+    };
+    const system = `你是影视动画设计师。根据输入内容编写一段可在浏览器 2D Canvas 中运行的 JavaScript 动画代码。只输出 JSON：{"title":"动画标题","code":"可执行的函数体代码"}。代码将在 Web Worker 中运行，参数为 ctx（CanvasRenderingContext2D）、time（从 0 开始的秒数）、frame（帧序号）、scene（镜头及场景数据）。代码每帧只绘制当前画面，不创建循环，不访问 window、document、网络或外部资源。每帧先完整绘制不透明背景，再按 time 计算连续、可循环或有明确起止的动作。充分表现主体动作、机位运动感、光线和场景细节。使用标准 Canvas 2D API。代码不超过 300 行，不要用 Markdown 代码围栏。${mode === 'scene' ? '必须依据 scene.scene_graph 中的场景对象、位置和颜色呈现该场景，并让镜头动作发生在此场景里。' : '画面应准确表现镜头描述和角色动作。'}`;
+    ctx.setProgress(35, '生成 Canvas 动画代码');
+    const result = await adapter.chatJSON<{ title?: string; code?: string }>(system, JSON.stringify(context));
+    ctx.throwIfCancelled();
+    const code = typeof result?.code === 'string' ? result.code.trim() : '';
+    if (!code || code.length > 50_000) throw new Error('模型没有返回有效的 Canvas 动画代码');
+    ctx.setProgress(90, '完成代码检查');
+    return {
+      title: result.title?.trim() || shot.title || '镜头动画',
+      code,
+      engine: 'canvas2d',
+      duration_sec: shot.generation_duration_sec ?? shot.duration,
+      width: 720,
+      height: 405,
+      scene_version_id: sceneContext.version?.id ?? null,
+    };
+  });
+
   registerHandler('script.generate', 'GPU-VISION', async (ctx, input) => {
     const { script_id } = input as { script_id: string };
     const script = col<Script>('scripts').get(script_id);
     if (!script) throw new Error('剧本不存在');
     ctx.setProgress(10, '准备生成上下文');
-    const { adapter, model } = await resolveLLM();
+    const { adapter, model } = await resolveLLM(undefined, script.project_id);
     ctx.log(`使用模型: ${model.display_name}（${adapter.kind}）`);
     ctx.setProgress(30, '调用文本模型');
     // 注入时长预算约束（PRD FR-D1 / FR-D2）：让剧本结构与后续分镜预算一致
@@ -124,9 +225,9 @@ export function registerAllHandlers(): void {
     const script = col<Script>('scripts').get(script_id);
     if (!script) throw new Error('剧本不存在');
     ctx.setProgress(20, '分析剧本文本');
-    const { adapter } = await resolveLLM();
+    const { adapter } = await resolveLLM(undefined, script.project_id);
     const system = `你是剧本分析助手。输出 EXTRACT_SCHEMA JSON：{"characters":["名字"],"environments":["地点"],"props":["道具"]}。只输出 JSON。`;
-    const text = JSON.stringify(script.structured_content);
+    const text = script.content_text || JSON.stringify(script.structured_content);
     const extracted = await adapter.chatJSON<{ characters: string[]; environments: string[]; props: string[] }>(system, `剧本内容：${text}`);
     ctx.throwIfCancelled();
     ctx.setProgress(90, '生成候选列表');
@@ -143,6 +244,83 @@ export function registerAllHandlers(): void {
 
   // ================= 场景 =================
 
+  registerHandler('scene.generate', 'GPU-VISION', async (ctx, input) => {
+    const scene = col<Scene>('scenes').get(String(input.scene_id));
+    if (!scene) throw new Error('场景不存在');
+    const selection = ctx.task.model_id ? getSceneTextModel(ctx.task.model_id) : undefined;
+    if (!selection) throw new Error('所选纯文本或多模态模型或供应商已停用');
+    if (!isSceneGraph(input.scene_graph_json) || typeof input.instruction !== 'string') throw new Error('场景草稿或描述无效');
+    ctx.setProgress(25, '模型正在设计 3D 场景');
+    ctx.log(`使用模型: ${selection.model.display_name}`);
+    const { graph, note } = await generateSceneDraft(sceneTextAdapter(selection), input.scene_graph_json, input.instruction, scene);
+    ctx.throwIfCancelled();
+    return { scene_graph_json: graph, note };
+  });
+
+  registerHandler('scene.effect_reference', 'GPU-IMAGE', async (ctx, input) => {
+    const { scene_id, version_id, camera_id, camera: capturedCamera, reference_image_data_url, width, height, model_id, prompt } = input as {
+      scene_id: string; version_id: string; camera_id: string; camera?: CameraPreset;
+      reference_image_data_url?: string; width?: number; height?: number; model_id: string; prompt?: string;
+    };
+    const scene = col<Scene>('scenes').get(scene_id);
+    const version = col<SceneVersion>('scene_versions').get(version_id);
+    if (!scene || !version || version.scene_id !== scene_id) throw new Error('场景或场景版本不存在');
+    const camera = capturedCamera ?? version.scene_graph_json.cameras.find((item) => item.id === camera_id);
+    if (!camera) throw new Error('场景相机不存在');
+    const model = col('model_configs').get(model_id);
+    if (!model?.enabled || model.capability !== 'image_gen') throw new Error('图片生成模型已停用或能力不匹配');
+    ctx.setProgress(15, reference_image_data_url ? '读取当前 3D 视口截图' : '按场景相机渲染白模参考图');
+    ctx.throwIfCancelled();
+    const imageWidth = width ?? 960;
+    const imageHeight = height ?? 540;
+    const reference = reference_image_data_url
+      ? undefined
+      : renderSceneView(version.scene_graph_json, camera, {
+        width: imageWidth,
+        height: imageHeight,
+        label: `${scene.name} / ${camera.name}`,
+        style: 'clay',
+      });
+    const fullPrompt = [
+      `根据输入的 3D 视口参考图生成「${scene.name}」的最终效果图。`,
+      scene.description,
+      '严格保持参考图中的相机视角、透视、构图、物体数量、空间布局和主要轮廓，将场景转化为完整的最终效果。',
+      '使用真实可信的材质、色彩、光照和环境细节，不要添加会改变场景布局的主体物件。',
+      prompt,
+    ].filter(Boolean).join('；');
+    ctx.setProgress(45, '调用图片生成模型');
+    ctx.throwIfCancelled();
+    const result = await genImage({
+      prompt: fullPrompt,
+      sceneVersion: version,
+      camera,
+      referenceImageDataUrl: reference_image_data_url ?? `data:image/png;base64,${reference!.toString('base64')}`,
+      width: imageWidth,
+      height: imageHeight,
+      caption: `${scene.name} · ${camera.name} · 最终效果参考`,
+      frameLabel: 'SCENE-EFFECT-REFERENCE',
+      provenanceTaskId: ctx.task.id,
+      provenanceModelId: model_id,
+      provenancePrompt: fullPrompt,
+      provenanceParams: { role: 'scene_effect_reference', reference_source: 'scene_viewport' },
+    });
+    ctx.throwIfCancelled();
+    const latestVersion = col<SceneVersion>('scene_versions').get(version_id);
+    if (!latestVersion) throw new Error('场景版本已删除，无法保存效果参考图');
+    const updatedVersion = col<SceneVersion>('scene_versions').update(version_id, {
+      reference_media_ids: [...new Set([...latestVersion.reference_media_ids, result.media_id])],
+    });
+    ctx.setProgress(90, '保存效果图并关联到场景版本');
+    return {
+      output_media_ids: [result.media_id],
+      media_id: result.media_id,
+      scene_id,
+      scene_version_id: version_id,
+      camera_id,
+      reference_media_ids: updatedVersion?.reference_media_ids ?? [],
+    };
+  });
+
   registerHandler('scene.nl_operations', 'GPU-VISION', async (ctx, input) => {
     const { scene_id, instruction, version_id } = input as { scene_id: string; instruction: string; version_id?: string };
     const scene = col<Scene>('scenes').get(scene_id);
@@ -154,7 +332,7 @@ export function registerAllHandlers(): void {
         : undefined;
     if (!version) throw new Error('场景没有可编辑版本');
     ctx.setProgress(20, '解析自然语言指令');
-    const { adapter, model } = await resolveLLM();
+    const { adapter, model } = await resolveLLM(undefined, scene.project_id);
     ctx.log(`使用模型: ${model.display_name}`);
     // 给 LLM 场景图精简摘要（PRD 5.2）
     const summary = {
@@ -235,13 +413,13 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
   // ================= 图像 / 视频 / 音频 =================
 
   registerHandler('image.generate', 'GPU-IMAGE', async (ctx, input) => {
-    const { shot_id, take_id, prompt, seed, width, height, frame_type, style_tags, negative_prompt, reference_image_media_id } = input as {
+    const { shot_id, take_id, prompt, seed, width, height, frame_type, style_tags, negative_prompt, reference_image_media_id, reference_video_media_ids } = input as {
       shot_id?: string; take_id?: string; prompt?: string; seed?: number; width?: number; height?: number; frame_type?: string; style_tags?: string; negative_prompt?: string;
-      reference_image_media_id?: string;
+      reference_image_media_id?: string; reference_video_media_ids?: string[];
     };
     ctx.setProgress(15, '组装提示词');
     let finalPrompt = prompt ?? '';
-    let chars: Array<{ character: Character; look?: CharacterLook; state?: CharacterState; identityRefs: string[] }> = [];
+    let chars: ReturnType<typeof getShotRefs>['chars'] = [];
     let assets: Array<{ name: string; asset_type: string; role?: string }> = [];
     let shot: Shot | undefined;
     if (shot_id) {
@@ -255,13 +433,29 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       }
       if (frame_type === 'last' && shot.last_frame_prompt) finalPrompt = shot.last_frame_prompt;
     }
-    const assembled = assemblePrompt({ characters: chars, assets, shotLanguage: shot?.shot_language_json, style: style_tags });
+    const sceneContext = shot ? sceneOfShot(shot) : {};
+    const sceneCamera = sceneContext.version?.scene_graph_json.cameras[0];
+    const assembled = assemblePrompt({
+      characters: chars,
+      assets,
+      scene: sceneContext.scene ? {
+        name: sceneContext.scene.name,
+        mode: sceneContext.scene.scene_mode,
+        camera: sceneCamera?.name,
+      } : undefined,
+      shotLanguage: shot?.shot_language_json,
+      style: style_tags,
+    });
     const fullPrompt = [finalPrompt, assembled].filter(Boolean).join('；');
     ctx.log(`提示词：${fullPrompt.slice(0, 160)}`);
     // 身份参考图：角色的多视角标准图 + 选中的表情图（保证人物一致性）
     const identityRefs = [...new Set(chars.flatMap((c) => c.identityRefs ?? []))];
     if (identityRefs.length) ctx.log(`注入角色身份参考图 ${identityRefs.length} 张`);
-    const referenceIds = [...new Set([...(reference_image_media_id ? [reference_image_media_id] : []), ...identityRefs])];
+    const sceneRefs = sceneEffectReferenceIds(sceneContext.version);
+    if (sceneRefs.length) ctx.log(`注入场景效果参考图 ${sceneRefs.length} 张`);
+    const referenceIds = [...new Set([...sceneRefs, ...(reference_image_media_id ? [reference_image_media_id] : []), ...identityRefs])];
+    const videoFrameReferences = await sampleCharacterActionVideos(reference_video_media_ids ?? []);
+    if (videoFrameReferences.length) ctx.log(`从角色动作视频抽取 ${videoFrameReferences.length} 张参考帧`);
     ctx.setProgress(45, '调用图像生成模型');
     ctx.throwIfCancelled();
     const result = await genImage({
@@ -272,6 +466,7 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       height: height ?? 540,
       characters: chars,
       referenceImageMediaIds: referenceIds,
+      referenceImageDataUrls: videoFrameReferences,
       shotSize: shot?.shot_language_json?.shot_size,
       timeOfDay: guessTimeOfDay(shot, fullPrompt),
       lighting: shot?.shot_language_json?.lighting,
@@ -300,49 +495,93 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
   });
 
   registerHandler('video.generate', 'GPU-VIDEO', async (ctx, input) => {
-    const { shot_id, mode, prompt, motion, duration, fps, seed, first_frame_media_id, last_frame_media_id, model_id } = input as {
-      shot_id?: string; mode?: 't2v' | 'i2v' | 'first_last'; prompt?: string; motion?: string; duration?: number; fps?: number; seed?: number;
-      first_frame_media_id?: string; last_frame_media_id?: string; model_id?: string;
+    const { shot_id, mode, prompt, motion, duration, fps, seed, first_frame_media_id, last_frame_media_id, model_id, auto_frames, image_model_id,
+      modification_prompt, reference_image_media_ids, source_video_media_id, uploaded_video_media_id } = input as {
+      shot_id?: string; mode?: 't2v' | 'i2v' | 'first_last' | 'v2v'; prompt?: string; motion?: string; duration?: number; fps?: number; seed?: number;
+      first_frame_media_id?: string; last_frame_media_id?: string; model_id?: string; auto_frames?: boolean; image_model_id?: string;
+      modification_prompt?: string; reference_image_media_ids?: string[]; source_video_media_id?: string; uploaded_video_media_id?: string;
     };
     ctx.setProgress(10, '视频生成预检');
-    let chars: Array<{ character: Character; look?: CharacterLook; state?: CharacterState; identityRefs: string[] }> = [];
+    const shot = shot_id ? col<Shot>('shots').get(shot_id) : undefined;
+    if (shot_id && !shot) throw new Error('镜头不存在');
+    const project = shot ? col<Project>('projects').get(shot.project_id) : undefined;
+    const { chars, assets } = shot ? getShotRefs(shot) : { chars: [], assets: [] };
+    const sceneContext = shot ? sceneOfShot(shot) : {};
     let finalPrompt = prompt ?? '';
     let baseImageId = first_frame_media_id;
     let lastImageId = last_frame_media_id;
-    if (shot_id) {
-      const shot = col<Shot>('shots').get(shot_id);
-      if (shot) {
-        chars = getShotRefs(shot).chars;
-        finalPrompt = finalPrompt || shot.motion_prompt || shot.first_frame_prompt || shot.title || '影视镜头';
-        baseImageId = baseImageId ?? findSelectedFirstFrame(shot.id);
-        lastImageId = lastImageId ?? findSelectedLastFrame(shot.id);
-        if ((mode === 'i2v' || mode === 'first_last') && !baseImageId) {
-          throw new Error('图生视频模式需要先在分镜中锁定首帧图（或直接上传参考图）');
-        }
-        if (mode === 'first_last' && !lastImageId) {
-          throw new Error('首尾帧模式需要先在分镜中锁定尾帧图');
-        }
+    if (shot) {
+      finalPrompt ||= [shot.first_frame_prompt, shot.motion_prompt].filter(Boolean).join('；') || shot.title || '影视镜头';
+      if (mode !== 't2v' && mode !== 'v2v') baseImageId ??= shot.first_frame_media_id ?? findSelectedFirstFrame(shot.id);
+      if (mode === 'first_last' || !mode) lastImageId ??= shot.last_frame_media_id ?? findSelectedLastFrame(shot.id);
+      if (auto_frames && model_id && resolveVideoModelForProject(shot.project_id, model_id).id !== model_id) {
+        throw new Error('所选视频模型已停用，请重新选择');
       }
     }
-    const assembled = assemblePrompt({ characters: chars, assets: [] });
-    // 身份参考图：角色的多视角标准图 + 选中的表情图（不占首/尾帧位）
-    const identityRefs = [...new Set(chars.flatMap((c) => c.identityRefs ?? []))];
-    if (identityRefs.length) ctx.log(`注入角色身份参考图 ${identityRefs.length} 张`);
+    const assembled = assemblePrompt({
+      characters: chars, assets,
+      scene: sceneContext.scene ? { name: sceneContext.scene.name, mode: sceneContext.scene.scene_mode } : undefined,
+      shotLanguage: shot?.shot_language_json,
+    });
+    const sceneRefs = sceneEffectReferenceIds(sceneContext.version);
+    const primaryCharacter = chars.find((item) => item.identityRefs.length)?.identityRefs[0];
+    const identityRefs = [...new Set([
+      ...(primaryCharacter ? [primaryCharacter] : []), ...sceneRefs.slice(0, 1),
+      ...chars.flatMap((c) => c.identityRefs[0] ? [c.identityRefs[0]] : []),
+      ...chars.flatMap((c) => c.identityRefs), ...sceneRefs,
+    ])];
+    const aspectRatio = project?.aspect_ratio;
+    const dimensions = aspectRatio === '9:16' ? { width: 408, height: 720 }
+      : aspectRatio === '1:1' ? { width: 576, height: 576 }
+        : aspectRatio === '2.35:1' ? { width: 720, height: 306 } : { width: 720, height: 408 };
+    if ((mode === 'i2v' || mode === 'first_last') && !baseImageId) {
+      if (!auto_frames) throw new Error('图生视频模式需要先在分镜中锁定首帧图（或直接上传参考图）');
+      ctx.setProgress(14, '视频模型需要首帧，正在生成参考帧');
+      const frame = await genImage({
+        prompt: [shot?.first_frame_prompt || finalPrompt, assembled].filter(Boolean).join('；'),
+        referenceImageMediaIds: identityRefs, ...dimensions,
+        provenanceTaskId: ctx.task.id, provenanceModelId: image_model_id,
+      });
+      baseImageId = frame.media_id;
+      ctx.throwIfCancelled();
+    }
+    if (mode === 'first_last' && !lastImageId) {
+      if (!auto_frames) throw new Error('首尾帧模式需要先在分镜中锁定尾帧图');
+      ctx.setProgress(24, '正在生成尾帧参考');
+      const frame = await genImage({
+        prompt: [shot?.last_frame_prompt || finalPrompt, assembled].filter(Boolean).join('；'),
+        referenceImageMediaIds: [baseImageId!, ...identityRefs], ...dimensions,
+        provenanceTaskId: ctx.task.id, provenanceModelId: image_model_id,
+      });
+      lastImageId = frame.media_id;
+    }
+    // 动作参考视频：角色在镜头中选中的基础动作视频（供支持 V2V/动作参考的模型使用）
+    const actionVideoRefs = [...new Set(chars.map((c) => c.action?.media_id).filter((id): id is string => Boolean(id)))];
+    if (identityRefs.length) ctx.log(`注入角色及场景参考图 ${identityRefs.length} 张`);
+    if (actionVideoRefs.length) ctx.log(`注入角色动作参考视频 ${actionVideoRefs.length} 段`);
     ctx.log(`模式: ${mode === 'first_last' ? '首尾帧图生 FIRST_LAST' : mode === 'i2v' || baseImageId ? '图生视频 I2V' : '文生视频 T2V'}｜运动: ${motion ?? '默认'}`);
     ctx.setProgress(30, '生成关键帧序列');
     ctx.throwIfCancelled();
     const result = await genVideo({
-      prompt: [finalPrompt, assembled].filter(Boolean).join('；'),
-      motion: motion ?? shotMotion(col<Shot>('shots').get(shot_id ?? '')),
+      prompt: [finalPrompt, modification_prompt && `视频修改要求：${modification_prompt}`, assembled,
+        shot?.shot_language_json.dialogue && `对白：${shot.shot_language_json.dialogue}`].filter(Boolean).join('；'),
+      motion: motion ?? shotMotion(shot),
+      shotLanguage: shot?.shot_language_json,
+      negativePrompt: shot?.negative_prompt,
+      aspectRatio,
+      ...(auto_frames ? dimensions : {}),
       duration,
       fps,
       seed,
       baseImageMediaId: baseImageId,
       lastImageMediaId: lastImageId,
-      identityReferenceMediaIds: identityRefs,
-      provenanceTaskId: (input['task_id'] as string) ?? undefined,
+      identityReferenceMediaIds: [...new Set([...(reference_image_media_ids ?? []), ...identityRefs])],
+      sourceVideoMediaId: uploaded_video_media_id ?? source_video_media_id,
+      referenceVideoMediaIds: actionVideoRefs.length ? actionVideoRefs : undefined,
+      provenanceTaskId: ctx.task.id,
       provenanceModelId: model_id ?? (input['model_id'] as string) ?? undefined,
     });
+    ctx.throwIfCancelled();
     ctx.setProgress(85, 'ffmpeg 合成 MP4 并回收结果');
     return {
       output_media_ids: [result.media_id], media_id: result.media_id, seed: result.seed,
@@ -351,19 +590,76 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     };
   });
 
-  // ================= 角色参考素材生成（多视角 / 表情图 / 动作视频） =================
+  // ================= 角色参考素材生成（候选主图 / 多视角 / 表情图 / 动作视频） =================
 
-  /** AI 生成多视角标准图：以已有参考图为人物锚点，补齐缺失视角 */
+  /** 新建角色前的候选主图生成（纯文字描述文生图，或参考图 + 文字描述图生图） */
+  registerHandler('character.preview.generate', 'GPU-IMAGE', async (ctx, input) => {
+    const { name, prompt, negative_prompt, model_id, reference_media_ids, width, height, seed } = input as {
+      name?: string;
+      prompt?: string;
+      negative_prompt?: string;
+      model_id?: string;
+      reference_media_ids?: string[];
+      width?: number;
+      height?: number;
+      seed?: number;
+    };
+    const refs = (reference_media_ids ?? []).filter(Boolean);
+    ctx.setProgress(20, refs.length ? `加载 ${refs.length} 张参考图` : '准备文字描述生图');
+    ctx.throwIfCancelled();
+    ctx.log(`角色主图候选生成｜模式=${refs.length ? `图生图(${refs.length}图)` : '文生图'}｜尺寸=${width ?? 1024}x${height ?? 1024}`);
+    ctx.setProgress(45, '调用生图模型生成角色主图');
+    const result = await genImage({
+      prompt: prompt ?? `角色「${name ?? '新角色'}」标准人物形象图`,
+      negativePrompt: negative_prompt,
+      referenceImageMediaIds: refs.length ? refs : undefined,
+      width: width ?? 1024,
+      height: height ?? 1024,
+      seed,
+      caption: `${name ?? '角色'}·主图候选`,
+      frameLabel: 'CHAR-PREVIEW',
+      provenanceTaskId: (input['task_id'] as string) ?? undefined,
+      provenanceModelId: model_id ?? (input['model_id'] as string) ?? undefined,
+      provenancePrompt: prompt,
+    });
+    const media = getMedia(result.media_id);
+    ctx.setProgress(100, '主图候选已生成');
+    return {
+      output_media_ids: [result.media_id],
+      media_id: result.media_id,
+      storage_uri: media?.storage_uri ?? null,
+      seed: result.seed,
+      width: result.width,
+      height: result.height,
+      model_id: model_id ?? null,
+      used_references: refs.length,
+    };
+  });
+
+  /** AI 生成 / 调整重生成单视角标准图：以角色主图为锚点，支持自定义提示词、尺寸、模型与额外参考图 */
   registerHandler('character.view.generate', 'GPU-IMAGE', async (ctx, input) => {
-    const { character_id, view_type, view_id, label, prompt, model_id, reference_media_ids } = input as {
-      character_id?: string; view_type?: CharacterViewType; view_id?: string; label?: string; prompt?: string; model_id?: string; reference_media_ids?: string[];
+    const {
+      character_id, view_type, view_id, label, prompt, negative_prompt, model_id,
+      reference_media_ids, width, height, seed,
+    } = input as {
+      character_id?: string;
+      view_type?: CharacterViewType;
+      view_id?: string;
+      label?: string;
+      prompt?: string;
+      negative_prompt?: string;
+      model_id?: string;
+      reference_media_ids?: string[];
+      width?: number;
+      height?: number;
+      seed?: number;
     };
     const character = character_id ? col<Character>('characters').get(character_id) : undefined;
     if (!character) throw new Error('角色不存在');
-    ctx.setProgress(20, '准备角色身份参考图');
+    ctx.setProgress(20, '准备角色参考图与视角提示词');
     ctx.throwIfCancelled();
     const refs = (reference_media_ids ?? []).filter(Boolean);
-    if (!refs.length) throw new Error('缺少角色参考图，无法保证人物一致性');
+    if (!refs.length && !prompt?.trim()) throw new Error('缺少角色参考图与提示词，无法生成视角图');
     ctx.log(`参考图 ${refs.length} 张｜视角：${view_type ?? ''}`);
     ctx.setProgress(50, `生成${label ?? '视角'}参考图`);
     ctx.throwIfCancelled();
@@ -371,9 +667,11 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     try {
       result = await genImage({
         prompt: prompt ?? `同一人物（${character.name}），标准形象图`,
-        referenceImageMediaIds: refs,
-        width: 1024,
-        height: view_type === 'full_body' ? 1536 : 1024,
+        negativePrompt: negative_prompt,
+        referenceImageMediaIds: refs.length ? refs : undefined,
+        width: width ?? 1024,
+        height: height ?? (view_type === 'full_body' ? 1536 : 1024),
+        seed,
         caption: `${character.name}·${label ?? view_type ?? ''}`,
         frameLabel: `CHAR-VIEW ${view_type ?? ''}`,
         provenanceTaskId: (input['task_id'] as string) ?? undefined,
@@ -381,19 +679,24 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
         provenancePrompt: prompt,
       });
     } catch (err) {
-      // 失败时把占位记录标记为失败，前端可显示并重试
+      // 失败时标记失败原因，但不清除此前已有的 media_id，避免重生成失败丢失原图
       if (view_id) {
         col<CharacterView>('character_views').update(view_id, { status: 'failed', error: (err as Error).message });
       }
       throw err;
     }
     ctx.setProgress(85, '写入视角素材');
+    if (character.status === 'draft') {
+      col<Character>('characters').update(character.id, { status: 'ready' });
+    }
     if (view_id) {
-      // 回填预建的占位记录（自动补齐流程）
+      // 回填预建或正在重生成的视角记录
       col<CharacterView>('character_views').update(view_id, {
         media_id: result.media_id,
         status: 'ready',
+        source: 'ai_generated',
         model_id: model_id ?? null,
+        note: prompt ?? undefined,
         error: undefined,
         updated_at: nowIso(),
       });
@@ -413,6 +716,7 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       view_type: view_type ?? 'custom',
       media_id: result.media_id,
       label,
+      note: prompt,
       is_primary: false,
       source: 'ai_generated',
       model_id: model_id ?? null,
@@ -427,32 +731,70 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     };
   });
 
-  /** AI 生成表情图：以角色多视角参考图为锚点，生成同人物的脸部表情特写 */
+  /** AI 生成脸部表情图：严格以单张脸部基准主图为人物锚点 + 可选表情参考图 + 详细设计提示词 */
   registerHandler('character.expression.generate', 'GPU-IMAGE', async (ctx, input) => {
-    const { character_id, label, prompt, model_id, reference_media_ids } = input as {
-      character_id?: string; label?: string; prompt?: string; model_id?: string; reference_media_ids?: string[];
+    const {
+      character_id, expression_id, label, prompt, user_prompt, negative_prompt, model_id,
+      face_anchor_media_id, expression_reference_media_ids, reference_media_ids, width, height, seed,
+    } = input as {
+      character_id?: string;
+      expression_id?: string;
+      label?: string;
+      prompt?: string;
+      user_prompt?: string;
+      negative_prompt?: string;
+      model_id?: string;
+      face_anchor_media_id?: string;
+      expression_reference_media_ids?: string[];
+      reference_media_ids?: string[];
+      width?: number;
+      height?: number;
+      seed?: number;
     };
     const character = character_id ? col<Character>('characters').get(character_id) : undefined;
     if (!character) throw new Error('角色不存在');
-    ctx.setProgress(20, '准备角色身份参考图');
+    ctx.setProgress(20, '准备脸部基准主图与表情参考图');
     ctx.throwIfCancelled();
     const refs = (reference_media_ids ?? []).filter(Boolean);
-    if (!refs.length) throw new Error('缺少角色参考图，无法保证人物一致性');
-    ctx.log(`参考图 ${refs.length} 张｜标签：${label ?? ''}`);
-    ctx.setProgress(50, '生成表情图');
+    if (!refs.length) throw new Error('缺少角色脸部基准主图，无法保证人物一致性');
+    ctx.log(`脸部锚点=${face_anchor_media_id ?? refs[0]}｜表情参考图=${expression_reference_media_ids?.length ?? 0} 张｜表情：${label ?? ''}`);
+    ctx.setProgress(50, `生成「${label ?? ''}」纯脸部特写表情`);
     ctx.throwIfCancelled();
     const result = await genImage({
-      prompt: prompt ?? `同一人物（${character.name}），表情：${label ?? ''}`,
+      prompt: prompt ?? `仅生成角色「${character.name}」的纯脸部特写镜头，目标表情：${label ?? ''}`,
+      negativePrompt: negative_prompt,
       referenceImageMediaIds: refs,
-      width: 1024,
-      height: 1024,
-      caption: `${character.name}·${label ?? '表情'}`,
-      frameLabel: `CHAR-EXPR ${label ?? ''}`,
+      width: width ?? 1024,
+      height: height ?? 1024,
+      seed,
+      caption: `${character.name}·脸部表情·${label ?? ''}`,
+      frameLabel: `CHAR-FACE-EXPR ${label ?? ''}`,
       provenanceTaskId: (input['task_id'] as string) ?? undefined,
       provenanceModelId: model_id ?? (input['model_id'] as string) ?? undefined,
       provenancePrompt: prompt,
     });
     ctx.setProgress(85, '写入表情素材');
+    if (expression_id) {
+      const existing = col<CharacterExpression>('character_expressions').get(expression_id);
+      if (existing && existing.character_id === character.id) {
+        const updated = col<CharacterExpression>('character_expressions').update(expression_id, {
+          label: label ?? existing.label,
+          media_id: result.media_id,
+          prompt: user_prompt ?? existing.prompt,
+          face_anchor_media_id: face_anchor_media_id ?? existing.face_anchor_media_id ?? null,
+          reference_media_ids: expression_reference_media_ids ?? existing.reference_media_ids ?? [],
+          source: 'ai_generated',
+          model_id: model_id ?? null,
+        })!;
+        return {
+          output_media_ids: [result.media_id],
+          media_id: result.media_id,
+          expression_id: updated.id,
+          label: updated.label,
+          seed: result.seed,
+        };
+      }
+    }
     const expr = col<CharacterExpression>('character_expressions').insert({
       id: newId('cexpr'),
       created_at: nowIso(),
@@ -460,7 +802,9 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       character_id: character.id,
       label: label ?? '表情',
       media_id: result.media_id,
-      prompt,
+      prompt: user_prompt ?? undefined,
+      face_anchor_media_id: face_anchor_media_id ?? refs[0] ?? null,
+      reference_media_ids: expression_reference_media_ids ?? [],
       source: 'ai_generated',
       model_id: model_id ?? null,
     } as CharacterExpression);
@@ -473,70 +817,146 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     };
   });
 
-  /** AI 生成动作视频：以角色全身图/主参考图为首帧，生成同人物的动作视频 */
   /**
-   * AI 生成动作视频（两段式，以角色多视角参考图为主体）：
-   *   1) 多视角参考图 --[图生图]--> 动作姿态首帧（严格保持人物一致）
-   *   2) 动作姿态首帧 --[图生视频]--> 动作视频（其余视角图作为身份参考随行）
-   * 动作文本只描述运动语义，不作为生成主体。
+   * AI 生成动作视频（支持自由组合角色多视角照片 + 多个表情图片）：
+   *   1) auto_pose 模式：以勾选的多视角图 + 表情图图生图产出融合表情与姿态的「动作首帧」；
+   *      direct_view / custom_image 模式：直接使用指定视角图/自定义图作为首帧；
+   *   2) 以动作首帧（+ 可选尾帧）+ 全部勾选的视角图与表情图作为身份参考，调用视频模型生成动作视频。
+   *   3) 支持传入 action_id 原地调整重生成。
    */
   registerHandler('character.action.generate', 'GPU-VIDEO', async (ctx, input) => {
-    const { character_id, label, prompt, duration, fps, base_image_media_id, reference_media_ids, identity_reference_media_ids, model_id } = input as {
-      character_id?: string; label?: string; prompt?: string; duration?: number; fps?: number;
-      base_image_media_id?: string; reference_media_ids?: string[]; identity_reference_media_ids?: string[]; model_id?: string;
+    const {
+      character_id, action_id, label, prompt, pose_frame_prompt, user_prompt, negative_prompt,
+      duration, fps, aspect_ratio, first_frame_mode, base_image_media_id, last_frame_media_id,
+      view_ids, expression_ids, expression_labels, reference_media_ids, identity_reference_media_ids,
+      model_id, image_model_id,
+    } = input as {
+      character_id?: string;
+      action_id?: string;
+      label?: string;
+      prompt?: string;
+      pose_frame_prompt?: string;
+      user_prompt?: string;
+      negative_prompt?: string;
+      duration?: number;
+      fps?: number;
+      aspect_ratio?: string;
+      first_frame_mode?: 'auto_pose' | 'direct_view' | 'custom_image';
+      base_image_media_id?: string;
+      last_frame_media_id?: string;
+      view_ids?: string[];
+      expression_ids?: string[];
+      expression_labels?: string[];
+      reference_media_ids?: string[];
+      identity_reference_media_ids?: string[];
+      model_id?: string;
+      image_model_id?: string;
     };
     const character = character_id ? col<Character>('characters').get(character_id) : undefined;
     if (!character) throw new Error('角色不存在');
     const refs = (reference_media_ids ?? identity_reference_media_ids ?? []).filter(Boolean);
-    if (!refs.length) throw new Error('缺少角色多视角参考图，动作视频需要以角色视角图为输入');
-    if (!base_image_media_id) throw new Error('缺少首帧参考图（请先上传角色参考图）');
+    if (!refs.length) throw new Error('请至少选择一张角色视角照片或表情图片');
+    if (!base_image_media_id) throw new Error('缺少首帧锚点图');
 
-    ctx.setProgress(15, '准备角色多视角参考图');
+    ctx.setProgress(15, '准备角色视角照片与表情图片');
     ctx.throwIfCancelled();
-    ctx.log(`动作：${label ?? ''}｜多视角参考图 ${refs.length} 张`);
+    ctx.log(`动作：${label ?? ''}｜视角=${view_ids?.length ?? 0} 张｜表情=${expression_labels?.join('、') || '无'}｜参考图共 ${refs.length} 张`);
 
-    // 1) 由多视角参考图生成「动作姿态首帧」
+    const ratio = aspect_ratio || '9:16';
+    const frameDims = ratio === '16:9'
+      ? { width: 1536, height: 864, vidW: 1280, vidH: 720 }
+      : ratio === '1:1'
+        ? { width: 1024, height: 1024, vidW: 768, vidH: 768 }
+        : { width: 1024, height: 1536, vidW: 720, vidH: 1280 };
+
+    // 1) 首帧准备：auto_pose 模式下用勾选的视角图 + 表情图融合生成姿态首帧
     let frameMediaId = base_image_media_id;
     let frameGenerated = false;
-    try {
-      ctx.setProgress(35, '根据多视角参考图生成动作姿态首帧');
-      ctx.throwIfCancelled();
-      const framePrompt = prompt
-        ? `${prompt}（动作姿态参考图：严格保持参考图中人物的脸型、五官、发型、服装与画风一致，固定机位，完整入镜）`
-        : `同一人物（${character.name}）的动作姿态参考图，动作：${label ?? ''}。严格保持参考图中人物的脸型、五官、发型、服装与画风一致，固定机位，完整入镜。`;
-      const frame = await genImage({
-        prompt: framePrompt,
-        referenceImageMediaIds: refs,
-        width: 1024,
-        height: 1536,
-        caption: `${character.name}·${label ?? '动作'}姿态`,
-        frameLabel: `CHAR-ACTION ${label ?? ''}`,
-        provenanceTaskId: (input['task_id'] as string) ?? undefined,
-        provenancePrompt: framePrompt,
-      });
-      frameMediaId = frame.media_id;
-      frameGenerated = true;
-      ctx.log(`动作姿态首帧已生成：${frame.media_id}`);
-    } catch (err) {
-      // 生图不可用时降级：直接用已有视角图作为首帧
-      ctx.log(`动作姿态首帧生成失败，降级使用已有视角图：${(err as Error).message}`, 'warn');
-      frameMediaId = base_image_media_id;
+    if ((first_frame_mode ?? 'auto_pose') === 'auto_pose') {
+      try {
+        ctx.setProgress(35, '融合所选视角与表情生成动作姿态首帧');
+        ctx.throwIfCancelled();
+        const framePrompt = pose_frame_prompt
+          || (prompt
+            ? `${prompt}（动作姿态起势首帧：严格保持参考图中人物外貌、服装与所选表情一致，固定机位，完整入镜）`
+            : `同一人物（${character.name}）的动作姿态参考图，动作：${label ?? ''}。严格保持参考图中人物的脸型、五官、发型、服装与画风一致，固定机位，完整入镜。`);
+        const frame = await genImage({
+          prompt: framePrompt,
+          negativePrompt: negative_prompt,
+          referenceImageMediaIds: refs,
+          width: frameDims.width,
+          height: frameDims.height,
+          caption: `${character.name}·${label ?? '动作'}姿态`,
+          frameLabel: `CHAR-ACTION ${label ?? ''}`,
+          provenanceTaskId: (input['task_id'] as string) ?? undefined,
+          provenanceModelId: image_model_id ?? undefined,
+          provenancePrompt: framePrompt,
+        });
+        frameMediaId = frame.media_id;
+        frameGenerated = true;
+        ctx.log(`动作姿态首帧已生成：${frame.media_id}`);
+      } catch (err) {
+        // 生图不可用时降级：直接使用选中的主视角图作为首帧
+        ctx.log(`动作姿态首帧生成失败，降级使用已有参考图：${(err as Error).message}`, 'warn');
+        frameMediaId = base_image_media_id;
+      }
+    } else {
+      ctx.log(`使用指定参考图直接作为首帧：${frameMediaId}`);
     }
 
-    // 2) 以动作姿态首帧生成动作视频（其余视角图作为身份参考随行）
-    ctx.setProgress(60, '生成动作视频');
+    // 2) 以动作姿态首帧（+可选尾帧）+ 所选视角与表情图生成动作视频
+    ctx.setProgress(60, '调用视频模型生成动作视频');
     ctx.throwIfCancelled();
     const result = await genVideo({
       prompt: prompt ?? `同一人物（${character.name}）完成动作：${label ?? ''}`,
       motion: label,
+      negativePrompt: negative_prompt,
+      aspectRatio: ratio,
       duration,
       fps: fps ?? 12,
+      width: frameDims.vidW,
+      height: frameDims.vidH,
       baseImageMediaId: frameMediaId,
+      lastImageMediaId: last_frame_media_id,
       identityReferenceMediaIds: refs,
       provenanceTaskId: (input['task_id'] as string) ?? undefined,
       provenanceModelId: model_id ?? (input['model_id'] as string) ?? undefined,
     });
+
     ctx.setProgress(85, '写入动作素材');
+    if (action_id) {
+      const existing = col<CharacterAction>('character_actions').get(action_id);
+      if (existing && existing.character_id === character.id) {
+        const updated = col<CharacterAction>('character_actions').update(action_id, {
+          label: label ?? existing.label,
+          media_id: result.media_id,
+          frame_media_id: frameMediaId,
+          last_frame_media_id: last_frame_media_id ?? null,
+          view_ids: view_ids ?? existing.view_ids ?? [],
+          expression_ids: expression_ids ?? existing.expression_ids ?? [],
+          expression_labels: expression_labels ?? existing.expression_labels ?? [],
+          reference_media_ids: refs,
+          prompt: user_prompt ?? existing.prompt,
+          duration: result.duration,
+          aspect_ratio: ratio,
+          source: 'ai_generated',
+          model_id: model_id ?? null,
+          image_model_id: image_model_id ?? null,
+        })!;
+        return {
+          output_media_ids: [result.media_id],
+          media_id: result.media_id,
+          action_id: updated.id,
+          label: updated.label,
+          duration: result.duration,
+          seed: result.seed,
+          frame_media_id: frameMediaId,
+          frame_generated: frameGenerated,
+          reference_media_ids: refs,
+        };
+      }
+    }
+
     const action = col<CharacterAction>('character_actions').insert({
       id: newId('cact'),
       created_at: nowIso(),
@@ -545,11 +965,17 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       label: label ?? '动作',
       media_id: result.media_id,
       frame_media_id: frameMediaId,
+      last_frame_media_id: last_frame_media_id ?? null,
+      view_ids: view_ids ?? [],
+      expression_ids: expression_ids ?? [],
+      expression_labels: expression_labels ?? [],
       reference_media_ids: refs,
-      prompt,
+      prompt: user_prompt ?? undefined,
       duration: result.duration,
+      aspect_ratio: ratio,
       source: 'ai_generated',
       model_id: model_id ?? null,
+      image_model_id: image_model_id ?? null,
     } as CharacterAction);
     return {
       output_media_ids: [result.media_id],
@@ -613,7 +1039,7 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     }
     ctx.setProgress(60, '视觉理解生成身份档案');
     ctx.throwIfCancelled();
-    const { adapter } = await resolveLLM();
+    const { adapter } = await resolveVisionLLM();
     // 把参考帧以多模态（image_url）方式随消息发送，模型才能真正"看到"画面
     const visionImages: Array<{ url: string; caption?: string }> = [];
     for (const id of refIds) {
@@ -827,7 +1253,7 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
       if (track.kind !== 'video' || track.muted) continue;
       for (const clip of (track.clips ?? []).slice().sort((a, b) => a.position - b.position)) {
         const media = getMedia(clip.source_media_id);
-        if (!media) continue;
+        if (!media || media.media_type !== 'video') throw new Error(`视频轨片段「${clip.source_label ?? clip.id}」缺少可用源视频`);
         videoClips.push({
           storageUri: media.storage_uri,
           sourceIn: clip.source_in,
@@ -839,27 +1265,28 @@ object_type 仅限：floor/wall/door/window/stair/furniture/prop/light/camera/bu
     }
     if (videoClips.length === 0) throw new Error('时间线视频轨没有可用片段');
     ctx.log(`共 ${videoClips.length} 个片段，预计时长 ${cursor.toFixed(1)}s；原始素材不会被覆盖`);
-    ctx.setProgress(20, 'FFmpeg 逐片段渲染');
-    let srtPath: string | undefined;
-    if (subtitles.length > 0) {
-      srtPath = path.join(TMP_DIR, `sub_${Date.now()}.srt`);
-      writeSrtFile(subtitles, srtPath);
+    const outName = `export_${timeline.name.slice(0, 80)}.mp4`;
+    const outPath = path.join(TMP_DIR, `${newId('export')}.mp4`);
+    const burnSubtitle = burn_subtitle ?? subtitles.length > 0;
+    const srtPath = burnSubtitle && subtitles.length > 0 ? path.join(TMP_DIR, `${newId('sub')}.srt`) : undefined;
+    try {
+      if (srtPath) writeSrtFile(subtitles, srtPath);
+      ctx.throwIfCancelled();
+      ctx.setProgress(45, 'FFmpeg 拼接与封装');
+      await renderTimeline(videoClips, outPath, { srtPath, burnSubtitle, videoFormat: timeline });
+      ctx.throwIfCancelled();
+      const { width, height, fps, duration } = await probeVideo(outPath);
+      ctx.setProgress(88, '结果回收');
+      const resultMedia = await saveMediaFile(defaultWorkspaceId(), outName, outPath, {
+        width, height, fps, duration,
+        provenance: { task_id: ctx.task.id, prompt: `时间线导出「${timeline.name}」`, params: { clips: videoClips.length, subtitles: subtitles.length } },
+      });
+      return { output_media_ids: [resultMedia.id], media_id: resultMedia.id, clips: videoClips.length, duration };
+    } finally {
+      for (const file of [outPath, srtPath]) {
+        if (file) try { fs.unlinkSync(file); } catch { /* ignore */ }
+      }
     }
-    ctx.throwIfCancelled();
-    const outName = `export_${timeline.name}_${Date.now()}.mp4`.replace(/\s+/g, '_');
-    const outPath = path.join(TMP_DIR, outName);
-    ctx.setProgress(45, 'FFmpeg 拼接与封装');
-    await renderTimeline(videoClips, outPath, { srtPath, burnSubtitle: burn_subtitle ?? subtitles.length > 0 });
-    ctx.setProgress(88, '结果回收');
-    const resultMedia = await saveMediaFile(defaultWorkspaceId(), outName, outPath, {
-      width: timeline.width,
-      height: timeline.height,
-      fps: timeline.fps,
-      provenance: { prompt: `时间线导出「${timeline.name}」`, params: { clips: videoClips.length, subtitles: subtitles.length } },
-    });
-    try { fs.unlinkSync(outPath); } catch { /* ignore */ }
-    if (srtPath) try { fs.unlinkSync(srtPath); } catch { /* ignore */ }
-    return { output_media_ids: [resultMedia.id], media_id: resultMedia.id, clips: videoClips.length, duration: Math.round(cursor * 100) / 100 };
   });
 }
 

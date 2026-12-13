@@ -13,9 +13,11 @@ import { genVideo } from '../gen/genRuntime.js';
 import { assemblePrompt } from '../gen/genRuntime.js';
 import { alignDurationToModel, assertVideoCapability, resolveVideoModelForProject } from '../models/registry.js';
 import { pipelineStore, findProfile, ensureProfile, resolveScriptBudget } from '../director/productionProfile.js';
-import { getMedia } from '../media/mediaService.js';
 import { designShotsForScene, designShotsForScript } from '../director/shotDesigner.js';
+import { planScreenplay, replaceScreenplayShots } from '../director/screenplay.js';
+import { assembleScriptTimeline, findUsableShotVideo, listScriptShots, prepareTimelineAssembly, shotVideoCandidates } from '../director/timelineAssembly.js';
 import { referenceMediaIds } from '../character/characterKit.js';
+import { sceneEffectReferenceIds } from '../scene/sceneReferences.js';
 import type {
   Character,
   CharacterLook,
@@ -23,10 +25,14 @@ import type {
   ProductionProfile,
   Project,
   Script,
+  Scene,
+  SceneVersion,
   Shot,
   StoryboardTake,
   StoryScene,
 } from '../../domain/types.js';
+
+interface ShotVideoResult { shot_id: string; media_id?: string; duration?: number; error?: string }
 
 function shotRefs(shot: Shot) {
   const chars = shot.character_refs.map((ref) => {
@@ -43,6 +49,13 @@ function shotIdentityRefs(shot: Shot): string[] {
     lookId: ref.look_id ?? null,
     expressionId: ref.state_json?.expression_id ?? null,
   })))];
+}
+
+function shotSceneContext(shot: Shot): { scene?: Scene; version?: SceneVersion } {
+  const storyScene = col<StoryScene>('story_scenes').get(shot.story_scene_id);
+  const scene = storyScene?.scene_id ? col<Scene>('scenes').get(storyScene.scene_id) : undefined;
+  const version = scene?.active_version_id ? col<SceneVersion>('scene_versions').get(scene.active_version_id) : undefined;
+  return { scene, version };
 }
 
 /** 本次批次内已生成的首帧媒体（供尾帧作参考图派生） */
@@ -97,6 +110,26 @@ export function registerDirectorFlowHandlers(): void {
     if (!script) throw new Error('剧本不存在');
     const project = col<Project>('projects').get(script.project_id);
     if (!project) throw new Error('项目不存在');
+    if (typeof input.screenplay_version === 'number') {
+      if (script.version !== input.screenplay_version) throw new Error('剧本已更新，请使用最新版本重新拆镜');
+      const model = resolveVideoModelForProject(project.id, String(input.video_model_id));
+      if (model.id !== input.video_model_id) throw new Error('所选视频模型已停用，请重新选择');
+      const profile = input.profile as ProductionProfile;
+      const plans = await planScreenplay({
+        script, project, model, profile,
+        textModelId: typeof input.text_model_id === 'string' ? input.text_model_id : undefined,
+        progress(completed, total) {
+          ctx.throwIfCancelled();
+          ctx.setProgress(10 + Math.round(completed / total * 82), `解析第 ${completed + 1}/${total} 段剧本`);
+        },
+      });
+      ctx.throwIfCancelled();
+      const created = replaceScreenplayShots(script, plans);
+      return {
+        shot_ids: created.map((item) => item.id), created: created.length, scene_count: plans.length,
+        total_duration_sec: created.reduce((sum, item) => sum + item.generation_duration_sec!, 0),
+      };
+    }
     const profile = profileId
       ? col<ProductionProfile>('production_profiles').get(profileId)
       : (findProfile(script.project_id, scriptId) ?? ensureProfile(script.project_id, scriptId));
@@ -181,7 +214,18 @@ export function registerDirectorFlowHandlers(): void {
               ? (shot.last_frame_prompt ?? shot.first_frame_prompt ?? '')
               : (shot.first_frame_prompt ?? '');
             const chars = shotRefs(shot);
-            const assembled = assemblePrompt({ characters: chars, assets: [], shotLanguage: shot.shot_language_json });
+            const sceneContext = shotSceneContext(shot);
+            const sceneCamera = sceneContext.version?.scene_graph_json.cameras[0];
+            const assembled = assemblePrompt({
+              characters: chars,
+              assets: [],
+              scene: sceneContext.scene ? {
+                name: sceneContext.scene.name,
+                mode: sceneContext.scene.scene_mode,
+                camera: sceneCamera?.name,
+              } : undefined,
+              shotLanguage: shot.shot_language_json,
+            });
             // 尾帧以首帧为参考图派生（图生图），保证人物/构图连续（PRD FR-G2）
             const referenceImageMediaId = frameType === 'last'
               ? (lockedFrameMedia(shot.id, 'first') ?? lastGeneratedFirstFrame.get(shot.id))
@@ -190,7 +234,7 @@ export function registerDirectorFlowHandlers(): void {
               prompt: [prompt, assembled].filter(Boolean).join('；'),
               characters: chars,
               referenceImageMediaId,
-              referenceImageMediaIds: shotIdentityRefs(shot),
+              referenceImageMediaIds: [...sceneEffectReferenceIds(sceneContext.version), ...shotIdentityRefs(shot)],
               shotSize: shot.shot_language_json.shot_size,
               lighting: shot.shot_language_json.lighting,
               caption: `${shot.shot_language_json.shot_size ?? ''}｜${shot.title ?? ''}`,
@@ -238,7 +282,7 @@ export function registerDirectorFlowHandlers(): void {
 
     const model = resolveVideoModelForProject(shots[0].project_id, modelId);
     const mediaIds: string[] = [];
-    const perShot: Array<{ shot_id: string; media_id?: string; duration?: number; error?: string }> = [];
+    const perShot: ShotVideoResult[] = [];
 
     for (let i = 0; i < shots.length; i++) {
       const shot = shots[i];
@@ -311,9 +355,7 @@ export function registerDirectorFlowHandlers(): void {
       // 阶段 1：分镜
       if (stage === 'shots') {
         ctx.setProgress(10, '按生产配置设计分镜');
-        const scenes = col('story_scenes').all()
-          .filter((s: { script_id: string }) => s.script_id === script.id)
-          .sort((a: { order_no: number }, b: { order_no: number }) => a.order_no - b.order_no);
+        const { scenes } = listScriptShots(script);
         const result = await designShotsForScript({ script, project, profile, scenes, mode: 'replace' });
         update({
           shot_ids: result.created.map((s) => s.id),
@@ -332,7 +374,7 @@ export function registerDirectorFlowHandlers(): void {
         ctx.setProgress(10, '批量生成首尾帧');
         const shotIds = pipeline.shot_ids.length
           ? pipeline.shot_ids
-          : col<Shot>('shots').find((s) => s.project_id === pipeline.project_id).map((s) => s.id);
+          : listScriptShots(script).shots.map((s) => s.id);
         const r = await runStoryboardBatch(ctx, shotIds, profile.frame_mode, pipelineId);
         update({
           status: r.failed > 0 ? 'PARTIAL' : 'COMPLETED',
@@ -347,22 +389,27 @@ export function registerDirectorFlowHandlers(): void {
         ctx.setProgress(10, '批量生成镜头视频');
         const shotIds = pipeline.shot_ids.length
           ? pipeline.shot_ids
-          : col<Shot>('shots').find((s) => s.project_id === pipeline.project_id).map((s) => s.id);
-        const r = await runVideoBatch(ctx, shotIds, profile.video_mode, pipelineId);
+          : listScriptShots(script).shots.map((s) => s.id);
+        const r = await runVideoBatch(ctx, project, shotIds, profile, pipelineId);
         update({
           status: r.failed > 0 ? 'PARTIAL' : 'COMPLETED',
           progress_json: { total: shotIds.length, succeeded: r.succeeded, failed: r.failed, running: 0, pending: 0 },
           errors: r.errors,
         });
-        return { output_media_ids: r.mediaIds, succeeded: r.succeeded, failed: r.failed };
+        return { output_media_ids: r.mediaIds, per_shot: r.perShot, succeeded: r.succeeded, failed: r.failed };
       }
 
       // 阶段 4：装配（把镜头视频汇入时间线）
       if (stage === 'assemble') {
         ctx.setProgress(20, '装配时间线');
-        const timeline = assembleTimeline(project.id, pipeline.shot_ids);
+        const { shots } = listScriptShots(script);
+        const requested = new Set(pipeline.shot_ids);
+        const useSubset = requested.size > 0 && (requested.size !== shots.length || shots.some((shot) => !requested.has(shot.id)));
+        const preview = await prepareTimelineAssembly(script, project, useSubset ? pipeline.shot_ids : undefined);
+        ctx.throwIfCancelled();
+        const { timeline } = assembleScriptTimeline(preview);
         ctx.log(`时间线已更新：${timeline.name}`);
-        update({ status: 'COMPLETED' });
+        update({ status: 'COMPLETED', progress_json: { total: preview.ready_count, succeeded: preview.ready_count, failed: 0, running: 0, pending: 0 } });
         return { output_media_ids: [], timeline_id: timeline.id };
       }
 
@@ -428,7 +475,18 @@ async function runStoryboardBatch(
       try {
         const prompt = frameType === 'last' ? (shot.last_frame_prompt ?? shot.first_frame_prompt ?? '') : (shot.first_frame_prompt ?? '');
         const chars = shotRefs(shot);
-        const assembled = assemblePrompt({ characters: chars, assets: [], shotLanguage: shot.shot_language_json });
+        const sceneContext = shotSceneContext(shot);
+        const sceneCamera = sceneContext.version?.scene_graph_json.cameras[0];
+        const assembled = assemblePrompt({
+          characters: chars,
+          assets: [],
+          scene: sceneContext.scene ? {
+            name: sceneContext.scene.name,
+            mode: sceneContext.scene.scene_mode,
+            camera: sceneCamera?.name,
+          } : undefined,
+          shotLanguage: shot.shot_language_json,
+        });
         // 尾帧以首帧为参考图派生（图生图），保证人物/构图连续（PRD FR-G2）
         const referenceImageMediaId = frameType === 'last'
           ? (lockedFrameMedia(shot.id, 'first') ?? lastGeneratedFirstFrame.get(shot.id))
@@ -437,6 +495,7 @@ async function runStoryboardBatch(
           prompt: [prompt, assembled].filter(Boolean).join('；'),
           characters: chars,
           referenceImageMediaId,
+          referenceImageMediaIds: [...sceneEffectReferenceIds(sceneContext.version), ...shotIdentityRefs(shot)],
           shotSize: shot.shot_language_json.shot_size,
           lighting: shot.shot_language_json.lighting,
           caption: `${shot.shot_language_json.shot_size ?? ''}｜${shot.title ?? ''}`,
@@ -473,15 +532,20 @@ async function runStoryboardBatch(
 /** 同步跑一批视频 */
 async function runVideoBatch(
   ctx: { setProgress(p: number, s?: string): void; log(m: string, l?: 'info' | 'warn' | 'error'): void; throwIfCancelled(): void; task: { id: string } },
+  project: Project,
   shotIds: string[],
-  mode: 't2v' | 'i2v' | 'first_last',
+  profile: ProductionProfile,
   pipelineId?: string,
-): Promise<{ mediaIds: string[]; succeeded: number; failed: number; errors: Array<{ code: string; message: string }> }> {  const mediaIds: string[] = [];
+) {
+  const mediaIds: string[] = [];
+  const perShot: ShotVideoResult[] = [];
   const errors: Array<{ code: string; message: string }> = [];
   let succeeded = 0;
   let failed = 0;
   const shots = shotIds.map((id) => col<Shot>('shots').get(id)).filter(Boolean) as Shot[];
-  const model = resolveVideoModelForProject(shots[0]?.project_id);
+  const model = resolveVideoModelForProject(project.id, profile.video_model_id ?? undefined);
+  const mode = profile.video_mode;
+  const candidates = shotVideoCandidates(project.id, shotIds);
 
   for (let i = 0; i < shots.length; i++) {
     const shot = shots[i];
@@ -489,15 +553,14 @@ async function runVideoBatch(
     ctx.throwIfCancelled();
     if (pipelineId) await waitIfPaused(ctx, pipelineId);
     // 幂等：该镜头已有成功的视频产物则跳过（暂停恢复/重跑不重复生成）
-    const done = col('generation_tasks')
-      .find((x: { input_snapshot?: Record<string, unknown>; status?: string }) =>
-        x.status === 'Succeeded' && (x.input_snapshot ?? {})['shot_id'] === shot.id && (x.input_snapshot ?? {})['task_type'] === 'video.generate');
-    if (done.length > 0) {
-      ctx.log(`镜头「${shot.title ?? shot.id}」已有视频产物，跳过`);
-      succeeded += 1;
-      continue;
-    }
     try {
+      const existing = await findUsableShotVideo(project.workspace_id, candidates.get(shot.id) ?? []);
+      if (existing) {
+        perShot.push({ shot_id: shot.id, ...existing });
+        ctx.log(`镜头「${shot.title ?? shot.id}」已有视频产物，跳过`);
+        succeeded += 1;
+        continue;
+      }
       const fps = shot.fps || 24;
       const sec = shot.duration_frames / fps;
       const aligned = alignDurationToModel(model, sec);
@@ -519,62 +582,16 @@ async function runVideoBatch(
         provenanceModelId: model.id,
       });
       mediaIds.push(result.media_id);
+      perShot.push({ shot_id: shot.id, media_id: result.media_id, duration: result.duration });
       succeeded += 1;
       ctx.log(`镜头「${shot.title ?? shot.id}」视频完成（${result.duration}s）`);
     } catch (err) {
       failed += 1;
-      errors.push({ code: 'VIDEO_FAILED', message: `镜头「${shot.title ?? shot.id}」：${(err as Error).message}` });
-      ctx.log(`镜头「${shot.title ?? shot.id}」失败：${(err as Error).message}`, 'warn');
+      const message = (err as Error).message;
+      perShot.push({ shot_id: shot.id, error: message });
+      errors.push({ code: 'VIDEO_FAILED', message: `镜头「${shot.title ?? shot.id}」：${message}` });
+      ctx.log(`镜头「${shot.title ?? shot.id}」失败：${message}`, 'warn');
     }
   }
-  return { mediaIds, succeeded, failed, errors };
-}
-
-/** 把镜头视频汇入剪辑台时间线 */
-function assembleTimeline(projectId: string, shotIds: string[]): { id: string; name: string } {
-  const shots = shotIds.map((id) => col<Shot>('shots').get(id)).filter(Boolean) as Shot[];
-  const name = `镜头成片 ${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
-  const clips = shots.map((shot) => {
-    // 片段必须引用该镜头的**视频产物**（而非首帧图片），否则剪辑台无法导出
-    const videoTask = col('generation_tasks')
-      .find((t: { task_type?: string; status?: string; input_snapshot?: Record<string, unknown> }) =>
-        t.task_type === 'video.generate' && t.status === 'Succeeded' && (t.input_snapshot ?? {})['shot_id'] === shot.id)
-      .sort((a: { created_at: string }, b: { created_at: string }) => b.created_at.localeCompare(a.created_at))[0] as
-        | { output_media_ids?: string[] }
-        | undefined;
-    const mediaId = videoTask?.output_media_ids?.[0];
-    if (!mediaId) return null;
-    const media = getMedia(mediaId);
-    const dur = media?.duration ?? shot.duration;
-    return {
-      id: newId('clip'),
-      source_media_id: mediaId,
-      source_in: 0,
-      source_out: dur,
-      position: 0,
-      // 来源标注（§6.4）：便于回溯到具体镜头
-      source_label: `${shot.order_no}. ${shot.title ?? '镜头'}（${dur.toFixed(1)}s）`,
-      source_shot_id: shot.id,
-    };
-  }).filter(Boolean) as Array<{
-    id: string; source_media_id: string; source_in: number; source_out: number; position: number;
-    source_label?: string; source_shot_id?: string;
-  }>;
-  let cursor = 0;
-  for (const c of clips) {
-    c.position = cursor;
-    cursor += c.source_out - c.source_in;
-  }
-  const timeline = col('timelines').insert({
-    id: newId('tl'),
-    created_at: nowIso(),
-    updated_at: nowIso(),
-    project_id: projectId,
-    name,
-    fps: 24,
-    width: 1920,
-    height: 1080,
-    tracks: [{ id: newId('trk'), kind: 'video', name: '镜头', clips: clips as never }],
-  } as never);
-  return { id: timeline.id, name: timeline.name };
+  return { mediaIds, perShot, succeeded, failed, errors };
 }

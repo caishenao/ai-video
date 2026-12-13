@@ -123,7 +123,7 @@ if (Test-Port $serverPort) {
   $body = 'npx tsx watch --ignore=node_modules --ignore=data --ignore=logs src/index.ts'
   if ($LocalStorage) {
     $localEnv = Join-Path $root 'server\.env.local'
-    [System.IO.File]::WriteAllText($localEnv, "MEDIA_STORAGE=local`r`n", [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText($localEnv, "MEDIA_STORAGE=local`r`n", (New-Object System.Text.UTF8Encoding($false)))
     $body = "npx tsx watch --env-file=.env.local --ignore=node_modules --ignore=data --ignore=logs src/index.ts"
   }
   $pid1 = Start-Detached (Join-Path $root 'server') $body 'server'

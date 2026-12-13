@@ -8,7 +8,9 @@ import path from 'node:path';
 import { TMP_DIR } from '../../config.js';
 import { newId } from '../../core/ids.js';
 import { hashString, mulberry32 } from '../media/png.js';
-import { decryptSecret, getProvider, routeModel, resolveVideoModel, alignDurationToModel, assertVideoCapability, videoLimits } from '../models/registry.js';
+import { decryptSecret, getModel, getProvider, routeModel, resolveVideoModel, alignDurationToModel, assertVideoCapability, videoLimits } from '../models/registry.js';
+import { joinEndpointUrl, resolveAuth } from '../models/auth.js';
+import { synthesizeRemoteSpeech } from '../providers/audioAdapter.js';
 import {
   renderStoryboard,
   renderVideoFrames,
@@ -68,7 +70,7 @@ export function assemblePrompt(parts: PromptParts): string {
   }
   const lang = parts.shotLanguage;
   if (lang) {
-    const langBits = [lang.shot_size, lang.camera_angle, lang.camera_move, lang.composition, lang.subject_action, lang.lighting && `光照:${lang.lighting}`, lang.environment].filter(Boolean);
+    const langBits = [lang.shot_size, lang.camera_position, lang.camera_angle, lang.camera_move, lang.composition, lang.subject_action, lang.lighting && `光照:${lang.lighting}`, lang.environment].filter(Boolean);
     if (langBits.length) segs.push(`镜头语言：${langBits.join('，')}`);
   }
   if (parts.style) segs.push(`整体风格：${parts.style}`);
@@ -95,6 +97,7 @@ export interface GenImageParams {
   provenanceTaskId?: string;
   provenancePrompt?: string;
   provenanceModelId?: string;
+  provenanceParams?: Record<string, unknown>;
   styleTags?: string;
   /** 参考图（媒体库 ID）：图生图模式——尾帧由首帧派生，保证连续性（PRD FR-G2） */
   referenceImageMediaId?: string;
@@ -102,6 +105,8 @@ export interface GenImageParams {
   referenceImageMediaIds?: string[];
   /** 参考图（直接给 data URL / base64），优先级高于 referenceImageMediaId */
   referenceImageDataUrl?: string;
+  /** 临时参考图（视频抽帧等），不写入媒体库 */
+  referenceImageDataUrls?: string[];
 }
 
 export const GEN_IMAGE_RUNTIME_VERSION = 'remote-openai-compatible-v5-multiref';
@@ -140,7 +145,7 @@ async function resolveReferenceImage(p: GenImageParams): Promise<ResolvedReferen
  * 顺序即优先级；缺失的媒体跳过而不是整体失败。
  */
 async function resolveReferenceImages(p: GenImageParams): Promise<ResolvedReference[]> {
-  const ids = [...new Set([...(p.referenceImageMediaIds ?? []), ...(p.referenceImageMediaId ? [p.referenceImageMediaId] : [])])];
+  const ids = [...new Set(p.referenceImageMediaIds ?? [])];
   const out: ResolvedReference[] = [];
   for (const id of ids) {
     const media = getMedia(id);
@@ -154,50 +159,129 @@ async function resolveReferenceImages(p: GenImageParams): Promise<ResolvedRefere
       // 单张参考图读取失败不影响整体生成
     }
   }
+  for (const dataUrl of p.referenceImageDataUrls ?? []) {
+    if (!dataUrl.startsWith('data:image/')) continue;
+    const parsed = parseDataUrl(dataUrl);
+    if (!parsed.base64) continue;
+    out.push({ dataUrl, base64: parsed.base64, mime: parsed.mime || 'image/png' });
+  }
   return out;
 }
 
-function resolveImageModel(preferredModelId?: string): { modelId: string; provider: NonNullable<ReturnType<typeof getProvider>>; apiKey: string } {
-  const model = routeModel('image_gen', preferredModelId);
+function resolveImageModel(preferredModelId?: string): {
+  model: NonNullable<ReturnType<typeof routeModel>>;
+  modelId: string;
+  provider: NonNullable<ReturnType<typeof getProvider>>;
+  apiKey: string;
+} {
+  const explicit = preferredModelId ? getModel(preferredModelId) : undefined;
+  const model = (explicit && explicit.enabled && (explicit.capability === 'image_gen' || explicit.capability === 'image_edit'))
+    ? explicit
+    : routeModel('image_gen', preferredModelId);
   if (!model) throw new Error('未配置可用的生图模型，请在模型管理中配置 image_gen 模型');
   const provider = getProvider(model.provider_id);
   if (!provider || !provider.enabled) throw new Error(`生图模型 Provider 不可用：${model.display_name}`);
-  if (provider.provider_type !== 'openai_compatible') {
+  if (provider.provider_type === 'mock') {
     throw new Error(`生图模型 Provider 暂不支持真实调用：${provider.provider_type}`);
   }
   const apiKey = decryptSecret(provider.encrypted_credential);
   if (!apiKey) throw new Error(`生图模型 Provider 未配置有效凭据：${provider.name}`);
-  return { modelId: model.model_id, provider, apiKey };
+  return { model, modelId: model.model_id, provider, apiKey };
 }
 
-async function requestRemoteImage(p: GenImageParams, modelId: string, provider: NonNullable<ReturnType<typeof getProvider>>, apiKey: string): Promise<{ bytes: Buffer; extension: string; revisedPrompt?: string; usedReference: boolean; mode: 'generations' | 'edits' | 'edits_fallback' }> {
+async function requestRemoteImage(
+  p: GenImageParams,
+  model: NonNullable<ReturnType<typeof routeModel>>,
+  provider: NonNullable<ReturnType<typeof getProvider>>,
+  apiKey: string,
+): Promise<{ bytes: Buffer; extension: string; revisedPrompt?: string; usedReference: boolean; mode: 'generations' | 'edits' | 'edits_fallback' }> {
   const base = (provider.base_url ?? '').replace(/\/$/, '');
   if (!base) throw new Error(`生图 Provider 未配置 base_url：${provider.name}`);
+  const imgCfg = model.image_config ?? {};
+  const modelId = model.model_id;
+  const auth = resolveAuth(provider, apiKey);
   const requestedWidth = Math.min(4096, Math.max(256, p.width ?? 1024));
   const requestedHeight = Math.min(4096, Math.max(256, p.height ?? 1024));
   const reference = await resolveReferenceImage(p);
-  const references = reference ? [reference] : await resolveReferenceImages(p);
+  const additionalReferences = await resolveReferenceImages({ ...p, referenceImageMediaId: undefined, referenceImageDataUrl: undefined });
+  const references = [...(reference ? [reference] : []), ...additionalReferences];
   // 参考图数量受模型能力上限约束（limits.max_input_images），超出部分丢弃而不是报错
-  const imageModel = routeModel('image_gen', p.provenanceModelId);
-  const maxRefs = imageModel?.limits?.max_input_images ?? 0;
+  const maxRefs = model.limits?.max_input_images ?? 0;
   const limited = maxRefs > 0 ? references.slice(0, maxRefs) : references;
   const opts = {
     model: modelId,
     prompt: p.prompt,
     width: requestedWidth,
     height: requestedHeight,
-    quality: p.quality,
+    quality: p.quality ?? imgCfg.default_quality,
     negativePrompt: p.negativePrompt,
     seed: p.seed,
     referenceImages: limited.map((r) => ({ dataUrl: r.dataUrl, base64: r.base64, mime: r.mime, filename: r.filename })),
   };
 
-  // 有参考图：优先走 OpenAI 图生图契约 /images/edits（multipart/form-data）
-  if (references.length) {
-    const form = buildEditForm(opts);
-    const res = await fetch(`${base}/images/edits`, {
+  // Gemini Image (:generateContent 返回 inlineData)
+  if (model.api_protocol === 'google_gemini_image' || provider.provider_type === 'gemini') {
+    const rawPath = imgCfg.generate_path || '/models/{model}:generateContent';
+    const url = joinEndpointUrl(base, rawPath.replace('{model}', encodeURIComponent(modelId)), auth.queryParams);
+    const parts: Array<Record<string, unknown>> = [{ text: p.prompt }];
+    for (const r of limited) {
+      if (r.base64) parts.push({ inlineData: { mimeType: r.mime || 'image/png', data: r.base64 } });
+    }
+    const res = await fetch(url, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { 'Content-Type': 'application/json', ...auth.headers },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+      }),
+      signal: AbortSignal.timeout(180000),
+    });
+    if (!res.ok) {
+      throw new Error(`Gemini 生图调用失败 HTTP ${res.status}: ${(await res.text()).slice(0, 500)}`);
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string }; text?: string }> } }>;
+    };
+    const imgPart = json.candidates?.[0]?.content?.parts?.find((part) => part.inlineData?.data);
+    if (!imgPart?.inlineData?.data) throw new Error('Gemini 生图返回未包含图片数据');
+    const mime = imgPart.inlineData.mimeType || 'image/png';
+    const extension = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
+    return {
+      bytes: Buffer.from(imgPart.inlineData.data, 'base64'),
+      extension,
+      usedReference: limited.length > 0,
+      mode: limited.length > 0 ? 'edits' : 'generations',
+    };
+  }
+
+  const genUrl = joinEndpointUrl(base, imgCfg.generate_path || '/images/generations', auth.queryParams);
+  const editUrl = joinEndpointUrl(base, imgCfg.edit_path || '/images/edits', auth.queryParams);
+  const refMode = imgCfg.reference_mode ?? 'auto';
+
+  // 有参考图：按 reference_mode 或默认先走 /images/edits，404/405/501 时回退 /images/generations + image
+  if (references.length) {
+    if (refMode === 'json_data_url' || refMode === 'json_url') {
+      const body = buildGenerationBodyWithReference(opts);
+      if (imgCfg.response_format && imgCfg.response_format !== 'auto') body.response_format = imgCfg.response_format;
+      const directRes = await fetch(genUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth.headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(180000),
+      });
+      if (!directRes.ok) {
+        const detail = (await directRes.text()).slice(0, 500);
+        throw new Error(`图生图模型调用失败 HTTP ${directRes.status}: ${detail}`);
+      }
+      const json = (await directRes.json()) as ImageGenerationResponse;
+      const parsed = await parseImageResponse(json);
+      return { ...parsed, usedReference: true, mode: 'edits_fallback' };
+    }
+
+    const form = buildEditForm(opts);
+    const res = await fetch(editUrl, {
+      method: 'POST',
+      headers: { ...auth.headers },
       body: form,
       signal: AbortSignal.timeout(180000),
     });
@@ -208,14 +292,14 @@ async function requestRemoteImage(p: GenImageParams, modelId: string, provider: 
     }
     // 端点不存在/未实现（部分网关只实现 generations）：回退为 generations + image 参考图
     const status = res.status;
-    if (status !== 404 && status !== 405 && status !== 501) {
+    if (refMode === 'multipart_edits' || (status !== 404 && status !== 405 && status !== 501)) {
       const detail = (await res.text()).slice(0, 500);
       throw new Error(`图生图模型调用失败 HTTP ${status}: ${detail}`);
     }
     console.warn(`[genImage] Provider 未提供 /images/edits（HTTP ${status}），回退为 /images/generations + image 参考图`);
-    const fallback = await fetch(`${base}/images/generations`, {
+    const fallback = await fetch(genUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      headers: { 'Content-Type': 'application/json', ...auth.headers },
       body: JSON.stringify(buildGenerationBodyWithReference(opts)),
       signal: AbortSignal.timeout(180000),
     });
@@ -229,10 +313,12 @@ async function requestRemoteImage(p: GenImageParams, modelId: string, provider: 
   }
 
   // 无参考图：标准文生图
-  const res = await fetch(`${base}/images/generations`, {
+  const genBody = buildGenerationBody(opts);
+  if (imgCfg.response_format && imgCfg.response_format !== 'auto') genBody.response_format = imgCfg.response_format;
+  const res = await fetch(genUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify(buildGenerationBody(opts)),
+    headers: { 'Content-Type': 'application/json', ...auth.headers },
+    body: JSON.stringify(genBody),
     signal: AbortSignal.timeout(180000),
   });
   if (!res.ok) {
@@ -262,16 +348,17 @@ async function parseImageResponse(json: ImageGenerationResponse): Promise<{ byte
 /** 通过已配置的真实 OpenAI-compatible Provider 生图；未配置时明确失败，不回退到 Mock。 */
 export async function genImage(p: GenImageParams): Promise<{ media_id: string; seed: number; width: number; height: number }> {
   const seed = p.seed ?? (hashString(p.prompt + Date.now()) % 1000000);
-  const { modelId, provider, apiKey } = resolveImageModel(p.provenanceModelId);
-  const remote = await requestRemoteImage(p, modelId, provider, apiKey);
+  const { model, modelId, provider, apiKey } = resolveImageModel(p.provenanceModelId);
+  const remote = await requestRemoteImage(p, model, provider, apiKey);
   const requestedWidth = Math.min(4096, Math.max(256, p.width ?? 1024));
   const requestedHeight = Math.min(4096, Math.max(256, p.height ?? 1024));
-  const model = routeModel('image_gen', p.provenanceModelId);
   const media = await saveMediaBuffer(defaultWorkspaceId(), `gen_image_${seed}.${remote.extension}`, remote.bytes, {
     width: requestedWidth,
     height: requestedHeight,
     provenance: {
       task_id: p.provenanceTaskId,
+      scene_version_id: p.sceneVersion?.id,
+      camera_id: p.camera?.id,
       prompt: p.provenancePrompt ?? p.prompt,
       model_id: model?.id,
       seed,
@@ -286,6 +373,7 @@ export async function genImage(p: GenImageParams): Promise<{ media_id: string; s
         image_to_image_mode: remote.mode,
         reference_image_media_id: p.referenceImageMediaId ?? null,
         reference_image_media_ids: p.referenceImageMediaIds ?? [],
+        ...p.provenanceParams,
       },
     },
   });
@@ -309,6 +397,14 @@ export interface GenVideoParams {
   lastImageMediaId?: string;
   /** 身份参考图（角色多视角标准图 + 表情）：保持人物一致性，不占首/尾帧位 */
   identityReferenceMediaIds?: string[];
+  /** 视频生视频（V2V）源视频媒体 ID */
+  sourceVideoMediaId?: string;
+  /** 视频生视频（V2V）参考视频媒体 ID 列表 */
+  referenceVideoMediaIds?: string[];
+  /** 外部视频平台素材组 ID */
+  materialGroupId?: string;
+  /** 外部视频平台素材 ID 列表 */
+  materialIds?: string[];
   provenanceTaskId?: string;
   provenanceModelId?: string;
 }
@@ -349,7 +445,11 @@ export async function genVideo(p: GenVideoParams): Promise<{ media_id: string; s
         first_frame_media_id: p.baseImageMediaId,
         last_frame_media_id: p.lastImageMediaId,
         // 身份参考图（角色多视角/表情）：保持人物一致性，按模型能力上限截断
-        reference_image_media_ids: (p.identityReferenceMediaIds ?? []).slice(0, Math.max(0, (videoLimits(model).max_input_images ?? 2))),
+      reference_image_media_ids: (p.identityReferenceMediaIds ?? []).slice(0, Math.max(0, (videoLimits(model).max_input_images ?? 2))),
+        source_video_media_id: p.sourceVideoMediaId,
+        reference_video_media_ids: p.referenceVideoMediaIds,
+        material_group_id: p.materialGroupId,
+        material_ids: p.materialIds,
         seed: p.seed,
         model_id: model.id,
         provider_id: provider.id,
@@ -444,16 +544,46 @@ export async function genVideo(p: GenVideoParams): Promise<{ media_id: string; s
 
 export interface GenTtsParams {
   text: string;
+  voice?: string;
+  format?: string;
   voiceSeed?: number;
   speed?: number;
   provenanceTaskId?: string;
   provenanceModelId?: string;
 }
 
-/** TTS（Mock：合成占位语音 WAV） */
+/** TTS：若已配置真实声音模型则调用远程接口，否则使用内置 Mock WAV 离线合成 */
 export async function genTts(p: GenTtsParams): Promise<{ media_id: string; duration: number }> {
   if (!p.text?.trim()) throw new Error('TTS 文本为空');
   const voiceSeed = p.voiceSeed ?? hashString(p.text) % 1000;
+  const model = routeModel('tts', p.provenanceModelId);
+  const provider = model ? getProvider(model.provider_id) : undefined;
+  if (model && provider && provider.enabled && provider.provider_type !== 'mock' && provider.base_url) {
+    const apiKey = decryptSecret(provider.encrypted_credential);
+    const remote = await synthesizeRemoteSpeech(model, provider, apiKey, {
+      text: p.text,
+      voice: p.voice,
+      speed: p.speed,
+      format: p.format,
+    });
+    const approxDuration = Math.max(0.5, Math.round((p.text.length / 4.5) * 100) / 100);
+    const media = await saveMediaBuffer(defaultWorkspaceId(), `tts_${voiceSeed}.${remote.extension}`, remote.bytes, {
+      duration: approxDuration,
+      provenance: {
+        task_id: p.provenanceTaskId,
+        prompt: p.text.slice(0, 200),
+        model_id: model.id,
+        seed: voiceSeed,
+        params: {
+          provider: provider.name,
+          protocol: model.api_protocol ?? 'openai_audio',
+          voice: p.voice ?? model.audio_config?.default_voice ?? null,
+          format: remote.extension,
+        },
+      },
+    });
+    return { media_id: media.id, duration: approxDuration };
+  }
   const wav = synthesizeTtsWav(p.text, voiceSeed, { speed: p.speed });
   const duration = (wav.length - 44) / 2 / 16000;
   const media = await saveMediaBuffer(defaultWorkspaceId(), `tts_${voiceSeed}.wav`, wav, {

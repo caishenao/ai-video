@@ -163,7 +163,7 @@ export async function generatePlan(project: LongVideoProject, brief: string, opt
   const targetSec = Math.round(project.target_duration_frames / project.fps);
   const { adapter, model } = await resolveLLM();
   let parsed: MockPlanShape;
-  if (adapter.kind === 'openai_compatible') {
+  if (adapter.kind !== 'mock') {
     const system = `你是长视频制片人。输出 LVP_PLAN_SCHEMA JSON：{"synopsis","genres":[],"episode_title","scene_units":[{"title","environment","time_of_day","lighting","shots":[{"shot_type","angle","move","action","dialogue_text","dialogue_character","duration_seconds","continuity"}]}]}。
 规则：所有 shots 的 duration_seconds 之和必须≈${targetSec} 秒（可±5%）；每个 shot 2-10 秒；continuity 取 CUT 或 CONTINUOUS；对白可选。只输出 JSON。`;
     const user = `创意简报：${brief}\n目标时长：${targetSec} 秒\n画幅：${project.aspect_ratio} ${project.resolution} @${project.fps}fps\n风格：${project.style_guide ?? ''}`;

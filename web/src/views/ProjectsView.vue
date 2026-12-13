@@ -55,6 +55,7 @@ const modelsByCap = computed<Record<string, ModelConfig[]>>(() => {
   for (const m of models.value) {
     if (!m.enabled) continue;
     (map[m.capability] ??= []).push(m);
+    if (m.capability === 'vision') (map.text ??= []).push(m);
   }
   return map;
 });
@@ -287,7 +288,9 @@ async function remove(p: Project) {
           <el-select v-model="form.model_bindings[opt.key]" clearable placeholder="跟随全局默认" style="width: 320px">
             <el-option
               v-for="m in (modelsByCap[opt.key] ?? [])"
-              :key="m.id" :label="`${m.display_name}（${m.model_id}）`" :value="m.id"
+              :key="m.id"
+              :label="opt.key === 'text' ? m.model_id : `${m.display_name}（${m.model_id}）`"
+              :value="m.id"
             />
           </el-select>
           <span v-if="opt.hint" style="font-size: 12px; color: var(--el-text-color-secondary); margin-left: 10px">{{ opt.hint }}</span>

@@ -9,14 +9,19 @@ import { addSseClient, removeSseClient, emit } from '../core/events.js';
 import { submitTask, taskStore, cancelTask, retryTask, pump, taskById } from '../services/tasks/taskEngine.js';
 import { graphStore, validateGraph, newGraphRecord, NODE_DEFS } from '../services/dag/dag.js';
 import {
-  listProviders, listModels, getProvider, routeModel, routeModelForProject, testProvider, encryptSecret, decryptSecret, maskSecret,
+  listProviders, listModels, getProvider, getModel, routeModel, routeModelForProject, testProvider, testModel, encryptSecret, decryptSecret, maskSecret,
   ensureBuiltinProviders,
 } from '../services/models/registry.js';
+import { listUpstreamModelIds } from '../services/models/upstreamModels.js';
+import {
+  createMaterialGroup, listMaterialGroups, getMaterialGroup, updateMaterialGroup, deleteMaterialGroup,
+  uploadMaterial, listMaterials, getMaterial, deleteMaterial,
+} from '../services/providers/videoMaterialService.js';
 import { UPLOAD_LIMITS, TMP_DIR } from '../config.js';
 import { saveMediaFile, defaultWorkspaceId, getMedia, ffmpegAvailable, mediaUrl, withMediaFile, probeVideo } from '../services/media/mediaService.js';
 import { readPngSize } from '../services/media/generators.js';
 import { actorOf, audit, h, HttpError, listQuery, ok, parseId } from './helpers.js';
-import type { GenerationTask, MediaAsset, ModelConfig, ModelProvider, Timeline, VideoRepaintJob, WorkflowGraph } from '../domain/types.js';
+import type { GenerationTask, MediaAsset, ModelConfig, ModelProvider, Timeline, VideoRepaintJob, WorkflowGraph, Workspace } from '../domain/types.js';
 
 export const productionRouter = Router();
 
@@ -158,7 +163,8 @@ productionRouter.post('/models/providers', h(async (req, res) => {
     base_url: body.base_url,
     encrypted_credential: encrypted,
     credential_masked: masked,
-    enabled: body.enabled ?? false,
+    auth_config: body.auth_config,
+    enabled: body.enabled ?? true,
     notes: body.notes,
   } as ModelProvider);
   audit(actorOf(req), 'create', 'model_provider', provider.id, { name: provider.name });
@@ -174,6 +180,7 @@ productionRouter.patch('/models/providers/:id', h(async (req, res) => {
   if (body.enabled != null) patch.enabled = body.enabled;
   if (body.notes != null) patch.notes = body.notes;
   if (body.provider_type != null) patch.provider_type = body.provider_type;
+  if (body.auth_config !== undefined) patch.auth_config = body.auth_config;
   if (body.credential) {
     patch.encrypted_credential = encryptSecret(body.credential);
     patch.credential_masked = maskSecret(body.credential);
@@ -190,6 +197,22 @@ productionRouter.post('/models/providers/:id/test', h(async (req, res) => {
   const result = await testProvider(provider);
   audit(actorOf(req), 'test', 'model_provider', provider.id, result);
   ok(res, result);
+}));
+
+productionRouter.get('/models/providers/:id/upstream-models', h(async (req, res) => {
+  const provider = getProvider(parseId(req));
+  if (!provider) throw new HttpError(404, '供应商不存在');
+  if (provider.provider_type === 'mock') throw new HttpError(400, '内置 Mock 供应商没有上游模型列表');
+  if (!provider.base_url?.trim()) throw new HttpError(400, '请先为供应商配置 Base URL');
+
+  let items: string[];
+  try {
+    items = await listUpstreamModelIds(provider, decryptSecret(provider.encrypted_credential));
+  } catch (err) {
+    throw new HttpError(502, (err as Error).message);
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  ok(res, { items, total: items.length });
 }));
 
 productionRouter.delete('/models/providers/:id', h(async (req, res) => {
@@ -238,10 +261,45 @@ function assertModelCapabilityParams(capability: string | undefined, limits: Mod
   }
 }
 
+function clearOtherDefaults(capability: string, keepId: string): void {
+  const siblings = col<ModelConfig>('model_configs').find(
+    (m) => m.capability === capability && m.id !== keepId && m.is_default === true,
+  );
+  for (const s of siblings) {
+    col<ModelConfig>('model_configs').update(s.id, { is_default: false });
+  }
+}
+
+function assertVideoMaterialConfig(videoConfig: ModelConfig['video_config']): void {
+  const mat = videoConfig?.material_api;
+  if (!mat || !mat.enabled) return;
+  const checkPath = (label: string, p?: string) => {
+    if (!p) return;
+    const trimmed = p.trim();
+    if (!trimmed.startsWith('/') && !/^https?:\/\//i.test(trimmed)) {
+      throw new Error(`素材配置中「${label}」路径必须以 / 或 http(s):// 开头：${trimmed}`);
+    }
+  };
+  checkPath('创建素材组', mat.group_endpoints?.create?.path);
+  checkPath('查询素材组列表', mat.group_endpoints?.list?.path);
+  checkPath('查询素材组详情', mat.group_endpoints?.get?.path);
+  checkPath('更新素材组', mat.group_endpoints?.update?.path);
+  checkPath('删除素材组', mat.group_endpoints?.delete?.path);
+  checkPath('上传/创建素材', mat.material_endpoints?.upload?.path);
+  checkPath('查询素材列表', mat.material_endpoints?.list?.path);
+  checkPath('查询素材详情', mat.material_endpoints?.get?.path);
+  checkPath('删除素材', mat.material_endpoints?.delete?.path);
+}
+
 productionRouter.post('/models', h(async (req, res) => {
   const body = req.body as Partial<ModelConfig>;
   if (!body.provider_id || !body.model_id || !body.capability) throw new HttpError(400, '缺少 provider_id / model_id / capability');
   assertModelCapabilityParams(body.capability, body.limits ?? {}, body.feature_flags ?? {});
+  try {
+    assertVideoMaterialConfig(body.video_config);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
   const model = col<ModelConfig>('model_configs').insert({
     id: newId('mconf'),
     created_at: nowIso(),
@@ -251,13 +309,24 @@ productionRouter.post('/models', h(async (req, res) => {
     model_id: body.model_id,
     display_name: body.display_name ?? body.name ?? body.model_id,
     capability: body.capability,
+    api_protocol: body.api_protocol,
     enabled: body.enabled ?? true,
+    is_default: body.is_default ?? false,
+    notes: body.notes,
+    input_schema: body.input_schema,
+    llm_config: body.llm_config,
+    image_config: body.image_config,
+    video_config: body.video_config,
+    audio_config: body.audio_config,
     feature_flags: body.feature_flags ?? {},
     limits: body.limits ?? {},
     license_profile: body.license_profile ?? {},
     cost_profile: body.cost_profile ?? {},
   } as ModelConfig);
-  audit(actorOf(req), 'create', 'model_config', model.id, { capability: body.capability, limits: body.limits });
+  if (model.is_default) {
+    clearOtherDefaults(model.capability, model.id);
+  }
+  audit(actorOf(req), 'create', 'model_config', model.id, { capability: body.capability, protocol: body.api_protocol, limits: body.limits });
   ok(res, model);
 }));
 
@@ -271,8 +340,16 @@ productionRouter.patch('/models/:id', h(async (req, res) => {
   const limits = patch.limits ?? cur.limits ?? {};
   const flags = patch.feature_flags ?? cur.feature_flags ?? {};
   assertModelCapabilityParams(capability, limits, flags);
+  try {
+    assertVideoMaterialConfig(patch.video_config ?? cur.video_config);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
   const updated = col<ModelConfig>('model_configs').update(id, patch);
-  audit(actorOf(req), 'update', 'model_config', id, { capability, limits });
+  if (patch.is_default === true) {
+    clearOtherDefaults(capability, id);
+  }
+  audit(actorOf(req), 'update', 'model_config', id, { capability, protocol: patch.api_protocol ?? cur.api_protocol, limits });
 
   // 视频模型时长上限变更时，提示受影响的镜头数（PRD FR-A5）
   let affected: { count: number; samples: string[] } | undefined;
@@ -296,6 +373,118 @@ productionRouter.patch('/models/:id', h(async (req, res) => {
 
 productionRouter.delete('/models/:id', h(async (req, res) => {
   ok(res, { deleted: col('model_configs').delete(parseId(req)) });
+}));
+
+/** 单模型协议与配置测试 */
+productionRouter.post('/models/:id/test', h(async (req, res) => {
+  const model = getModel(parseId(req));
+  if (!model) throw new HttpError(404, '模型不存在');
+  const result = await testModel(model);
+  audit(actorOf(req), 'test', 'model_config', model.id, result);
+  ok(res, result);
+}));
+
+// ==================== 视频模型素材组 & 素材代理接口（I2V / V2V） ====================
+
+function requireModelAndProvider(req: Parameters<Parameters<typeof h>[0]>[0]): { model: ModelConfig; provider: ModelProvider } {
+  const model = getModel(parseId(req));
+  if (!model) throw new HttpError(404, '模型不存在');
+  const provider = getProvider(model.provider_id);
+  if (!provider) throw new HttpError(404, '关联的供应商不存在');
+  return { model, provider };
+}
+
+productionRouter.get('/models/:id/material-groups', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const query: Record<string, string> = {};
+  for (const [k, v] of Object.entries(req.query)) {
+    if (typeof v === 'string' && v) query[k] = v;
+  }
+  const result = await listMaterialGroups(model, provider, query);
+  ok(res, result);
+}));
+
+productionRouter.post('/models/:id/material-groups', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const body = (req.body ?? {}) as { name?: string; description?: string; type?: string; extra?: Record<string, unknown> };
+  if (!body.name?.trim()) throw new HttpError(400, '素材组名称必填');
+  const result = await createMaterialGroup(model, provider, {
+    name: body.name.trim(),
+    description: body.description,
+    type: body.type,
+    extra: body.extra,
+  });
+  audit(actorOf(req), 'create_material_group', 'model_config', model.id, { name: body.name, remote_id: result.remote_id });
+  ok(res, result);
+}));
+
+productionRouter.get('/models/:id/material-groups/:groupId', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const groupId = String(req.params['groupId'] ?? '');
+  const result = await getMaterialGroup(model, provider, groupId);
+  ok(res, result);
+}));
+
+productionRouter.patch('/models/:id/material-groups/:groupId', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const groupId = String(req.params['groupId'] ?? '');
+  const result = await updateMaterialGroup(model, provider, groupId, (req.body ?? {}) as Record<string, unknown>);
+  ok(res, result);
+}));
+
+productionRouter.delete('/models/:id/material-groups/:groupId', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const groupId = String(req.params['groupId'] ?? '');
+  const result = await deleteMaterialGroup(model, provider, groupId);
+  audit(actorOf(req), 'delete_material_group', 'model_config', model.id, { groupId });
+  ok(res, result);
+}));
+
+productionRouter.get('/models/:id/materials', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const result = await listMaterials(model, provider, {
+    group_id: typeof req.query.group_id === 'string' ? req.query.group_id : undefined,
+    media_type: typeof req.query.media_type === 'string' ? req.query.media_type : undefined,
+  });
+  ok(res, result);
+}));
+
+productionRouter.post('/models/:id/materials', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const body = (req.body ?? {}) as {
+    media_id?: string;
+    url?: string;
+    media_type?: 'image' | 'video' | 'audio';
+    name?: string;
+    group_id?: string;
+    extra?: Record<string, unknown>;
+  };
+  const mediaType = body.media_type ?? 'image';
+  const result = await uploadMaterial(model, provider, {
+    media_id: body.media_id,
+    url: body.url,
+    media_type: mediaType,
+    name: body.name,
+    group_id: body.group_id,
+    extra: body.extra,
+  });
+  audit(actorOf(req), 'upload_material', 'model_config', model.id, { media_type: mediaType, remote_id: result.remote_id });
+  ok(res, result);
+}));
+
+productionRouter.get('/models/:id/materials/:materialId', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const materialId = String(req.params['materialId'] ?? '');
+  const result = await getMaterial(model, provider, materialId);
+  ok(res, result);
+}));
+
+productionRouter.delete('/models/:id/materials/:materialId', h(async (req, res) => {
+  const { model, provider } = requireModelAndProvider(req);
+  const materialId = String(req.params['materialId'] ?? '');
+  const result = await deleteMaterial(model, provider, materialId);
+  audit(actorOf(req), 'delete_material', 'model_config', model.id, { materialId });
+  ok(res, result);
 }));
 
 /** 能力路由探测：前端任务提交前展示将要使用的模型 */
@@ -433,7 +622,9 @@ const upload = multer({
 productionRouter.post('/upload', upload.single('file'), h(async (req, res) => {
   const file = req.file;
   if (!file) throw new HttpError(400, '没有文件');
-  const workspaceId = defaultWorkspaceId();
+  const requestedWorkspaceId = typeof req.body?.workspace_id === 'string' ? req.body.workspace_id : undefined;
+  if (requestedWorkspaceId && !col<Workspace>('workspaces').get(requestedWorkspaceId)) throw new HttpError(404, '工作空间不存在');
+  const workspaceId = requestedWorkspaceId ?? defaultWorkspaceId();
   try {
     const media = await saveMediaFile(workspaceId, file.originalname, file.path);
     // 记录图片尺寸：首尾帧流程需要沿用源图分辨率，避免视频生成时被重采样

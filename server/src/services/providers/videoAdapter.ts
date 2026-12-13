@@ -28,6 +28,14 @@ export interface VideoGenerateRequest {
   last_frame_media_id?: string;
   /** 身份参考图（角色多视角标准图 + 表情）：保持人物一致性，不占首/尾帧位 */
   reference_image_media_ids?: string[];
+  /** 视频生视频（V2V）源视频媒体 ID */
+  source_video_media_id?: string;
+  /** 视频生视频（V2V）参考视频媒体 ID 列表 */
+  reference_video_media_ids?: string[];
+  /** 已上传到外部视频平台的素材组 ID */
+  material_group_id?: string;
+  /** 已上传到外部视频平台的素材 ID 列表（图片或视频素材） */
+  material_ids?: string[];
   seed?: number;
   model_id: string;
   provider_id: string;
@@ -161,16 +169,50 @@ export function adapterForProvider(
   const baseUrl = provider.base_url ?? '';
   if (!baseUrl) return getVideoAdapter('mock')!;
 
-  if (providerType === 'comfyui') {
-    return createComfyUiVideoAdapter({ baseUrl, apiKey }, model);
+  const protocol = model.api_protocol;
+  const ep = model.video_config?.endpoints;
+
+  if (providerType === 'comfyui' || protocol === 'comfyui_video') {
+    return createComfyUiVideoAdapter({
+      baseUrl,
+      apiKey,
+      pollIntervalMs: ep?.poll_interval_ms,
+      timeoutMs: ep?.timeout_ms,
+    }, model);
   }
-  if (providerType === 'grsai') {
+  if (providerType === 'grsai' || protocol === 'grsai_video') {
     const limits = (model.limits ?? {}) as { max_resolution?: string };
     const resolution = (limits.max_resolution === '480p' || limits.max_resolution === '1080p' ? limits.max_resolution : '768p') as '480p' | '768p' | '1080p';
-    return createGrsaiVideoAdapter({ baseUrl, apiKey, resolution }, model);
+    return createGrsaiVideoAdapter({
+      baseUrl,
+      apiKey,
+      resolution,
+      submitPath: ep?.submit_path,
+      resultPath: ep?.status_path,
+      pollIntervalMs: ep?.poll_interval_ms,
+      timeoutMs: ep?.timeout_ms,
+    }, model);
   }
-  if (providerType === 'openai_compatible' || providerType === 'custom') {
-    return createOpenAiVideoAdapter({ baseUrl, apiKey }, model);
+  if (
+    providerType === 'openai_compatible' ||
+    providerType === 'volcengine' ||
+    providerType === 'kling' ||
+    providerType === 'minimax' ||
+    providerType === 'custom' ||
+    protocol === 'openai_video' ||
+    protocol === 'volcengine_seedance' ||
+    protocol === 'kling_video' ||
+    protocol === 'custom_video'
+  ) {
+    return createOpenAiVideoAdapter({
+      baseUrl,
+      apiKey,
+      submitPath: ep?.submit_path,
+      statusPathTemplate: ep?.status_path,
+      contentPathTemplate: ep?.content_path,
+      pollIntervalMs: ep?.poll_interval_ms,
+      timeoutMs: ep?.timeout_ms,
+    }, model);
   }
   return getVideoAdapter('mock')!;
 }

@@ -13,7 +13,7 @@ const taskType = ref('');
 const logTask = ref<GenerationTask | null>(null);
 const logVisible = ref(false);
 
-const TYPES = ['', 'image.generate', 'video.generate', 'audio.tts', 'script.generate', 'scene.nl_operations', 'scene.render_view', 'canvas.execute', 'timeline.render', 'video.repaint', 'character.ingest', 'media.gen3d'];
+const TYPES = ['', 'image.generate', 'video.generate', 'audio.tts', 'script.generate', 'scene.generate', 'scene.nl_operations', 'scene.render_view', 'canvas.execute', 'timeline.render', 'video.repaint', 'character.ingest', 'media.gen3d'];
 const STATUSES = ['', 'Queued', 'Running', 'Succeeded', 'Failed', 'Cancelled'];
 
 async function load() {

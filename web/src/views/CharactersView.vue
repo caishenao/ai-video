@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { api, uploadFile, type ListResult } from '@/api/client';
+import { api, mediaUrl, uploadFile, type ListResult } from '@/api/client';
 import type {
-  Character, CharacterAction, CharacterExpression, CharacterIngestion, CharacterLook, CharacterView,
-  CharacterViewType, KitReadiness, VoiceProfile,
+  Character, CharacterAction, CharacterExpression, CharacterLook, CharacterView,
+  CharacterViewType, KitReadiness, ModelConfig, VoiceProfile,
 } from '@/api/types';
 import { useProjectStore } from '@/stores/project';
 import MediaPreview from '@/components/MediaPreview.vue';
-import { fileKey as fileKeyOf, isDuplicateFile } from '@/utils/fileDedup';
+import CharacterCreateDialog from '@/components/characters/CharacterCreateDialog.vue';
+import RegenerateViewDialog from '@/components/characters/RegenerateViewDialog.vue';
+import ExpressionStudioPanel from '@/components/characters/ExpressionStudioPanel.vue';
+import ActionStudioPanel from '@/components/characters/ActionStudioPanel.vue';
 
 const projectStore = useProjectStore();
 
@@ -23,20 +26,47 @@ const VIEW_SLOTS: Array<{ key: CharacterViewType; label: string; hint: string }>
   { key: 'back', label: '背面', hint: '背面镜头' },
   { key: 'custom', label: '自定义', hint: '其他角度' },
 ];
-/** 常用表情 / 动作标签 */
-const EXPR_PRESETS = ['微笑', '惊讶', '严肃', '开心', '悲伤', '愤怒', '平静', '恐惧'];
-const ACT_PRESETS = ['走路', '转身', '坐下', '起立', '挥手', '奔跑', '打斗', '点头'];
-
-
 const characters = ref<Character[]>([]);
+const searchQuery = ref('');
+const statusFilter = ref('all');
+
+const filteredCharacters = computed(() => {
+  const query = searchQuery.value.trim().toLocaleLowerCase();
+  return characters.value.filter((character) => {
+    const summary = character.kit_summary;
+    const matchesQuery = !query || [
+      character.name,
+      character.handle,
+      ...(summary?.expression_labels ?? []),
+      ...(summary?.action_labels ?? []),
+    ].some((value) => value?.toLocaleLowerCase().includes(query));
+    const matchesStatus = statusFilter.value === 'all' || character.status === statusFilter.value;
+    return matchesQuery && matchesStatus;
+  });
+});
+
+const roleStats = computed(() => {
+  const list = characters.value;
+  const totalViews = list.reduce((s, c) => s + (c.kit_summary?.view_count ?? 0), 0);
+  const totalExprs = list.reduce((s, c) => s + (c.kit_summary?.expression_count ?? 0), 0);
+  const totalActs = list.reduce((s, c) => s + (c.kit_summary?.action_count ?? 0), 0);
+  const enoughCount = list.filter((c) => c.kit_summary?.readiness_level === 'enough').length;
+  return {
+    total: list.length,
+    enough: enoughCount,
+    ready: list.filter((c) => c.status === 'ready').length,
+    totalViews,
+    totalExprs,
+    totalActs,
+  };
+});
+
 const loading = ref(false);
 const detailVisible = ref(false);
 const detail = ref<null | {
   character: Character;
-  versions: Array<{ id: string; version: number; description: string; status: string; identity_refs: string[] }>;
   looks: CharacterLook[];
   voices: VoiceProfile[];
-  ingestions: CharacterIngestion[];
   views: CharacterView[];
   expressions: CharacterExpression[];
   actions: CharacterAction[];
@@ -44,12 +74,15 @@ const detail = ref<null | {
   reference_hint?: string;
   shot_refs: number;
 }>(null);
-const activeTab = ref('identity');
 
-/** 素材生成中（视图位 / 表情 / 动作） */
+const activeTab = ref<'views' | 'expressions' | 'actions' | 'looks' | 'voices'>('views');
+
+/** 详情顶栏：角色名称 / Handle / 状态快速编辑 */
+const basicForm = reactive({ name: '', handle: '', status: 'ready' });
+const savingBasic = ref(false);
+
+/** 素材生成中（视图位） */
 const kitBusy = ref('');
-const exprForm = reactive({ label: '', prompt: '' });
-const actForm = reactive({ label: '', prompt: '', duration: 4 });
 
 /** 视角位 -> 参考图 */
 const viewsByType = computed<Record<string, CharacterView | undefined>>(() => {
@@ -58,26 +91,65 @@ const viewsByType = computed<Record<string, CharacterView | undefined>>(() => {
   return map;
 });
 
-function readinessLabel(r: KitReadiness): string {
-  return r.level === 'enough' ? '参考充分' : r.level === 'recommended' ? '建议补充' : '素材不足';
+function readinessLabel(level: KitReadiness['level'] | undefined): string {
+  return level === 'enough' ? '参考充分' : level === 'recommended' ? '建议补充' : '素材不足';
 }
 
-function readinessTag(r: KitReadiness): 'success' | 'warning' | 'danger' {
-  return r.level === 'enough' ? 'success' : r.level === 'recommended' ? 'warning' : 'danger';
+function readinessTag(level: KitReadiness['level'] | undefined): 'success' | 'warning' | 'danger' {
+  return level === 'enough' ? 'success' : level === 'recommended' ? 'warning' : 'danger';
 }
 
 const createDialog = ref(false);
+const imageModels = ref<ModelConfig[]>([]);
+const videoModels = ref<ModelConfig[]>([]);
+
+/** 单视角调整并重新生成弹窗状态 */
+const regenDialog = ref(false);
+const regenSlot = ref<{ key: CharacterViewType; label: string }>({ key: 'front_portrait', label: '正面头像' });
+
+const primaryViewMedia = computed(() => {
+  const views = detail.value?.views ?? [];
+  const primary = views.find((v) => v.is_primary && v.media_id)
+    ?? views.find((v) => v.view_type === 'front_portrait' && v.media_id)
+    ?? views.find((v) => v.media_id);
+  return primary?.media_id ? mediaMap.value[primary.media_id] : undefined;
+});
+
+async function loadImageModels() {
+  try {
+    const res = await api.get<ListResult<ModelConfig>>('/models?page_size=500');
+    imageModels.value = res.items.filter((m) => m.enabled && (m.capability === 'image_gen' || m.capability === 'image_edit'));
+    videoModels.value = res.items.filter((m) => m.enabled && m.capability === 'video_gen');
+  } catch {
+    imageModels.value = [];
+    videoModels.value = [];
+  }
+}
+
+function openRegenView(slot: { key: CharacterViewType; label: string }) {
+  regenSlot.value = slot;
+  regenDialog.value = true;
+}
+
+async function onRegenSubmitted() {
+  await refreshDetail();
+  startViewPolling();
+}
+
+async function onCharacterCreated(payload: { character: Character; autoViewCount: number }) {
+  await load();
+  const fresh = characters.value.find((c) => c.id === payload.character.id) ?? payload.character;
+  await openDetail(fresh, 'views');
+  if (payload.autoViewCount > 0) {
+    startViewPolling();
+  }
+}
 
 const lookDialog = ref(false);
 const lookForm = reactive({ name: '', hair: '', makeup: '', accessories: '', season_time: '', valid_story_range: '' });
 
 const voiceDialog = ref(false);
 const voiceForm = reactive({ language: 'zh-CN', style_notes: '' });
-
-const nlDialog = ref(false);
-const nlForm = reactive({ description: '' });
-const uploadLoading = ref(false);
-const ingestTaskId = ref('');
 
 async function load() {
   if (!projectStore.currentId) {
@@ -92,10 +164,12 @@ async function load() {
     loading.value = false;
   }
 }
+
 onMounted(async () => {
   if (!projectStore.loaded) await projectStore.load();
-  await load();
+  await Promise.all([load(), loadImageModels()]);
 });
+
 // 跟随全局当前项目：顶栏切换后自动刷新列表
 watch(() => projectStore.currentId, () => void load());
 
@@ -108,212 +182,51 @@ async function loadMediaMap() {
   mediaMap.value = map;
 }
 
-async function openDetail(c: Character) {
+async function openDetail(c: Character, initialTab?: 'views' | 'expressions' | 'actions' | 'looks' | 'voices') {
   const firstOpen = !detailVisible.value;
-  detail.value = await api.get(`/characters/${c.id}`);
+  const [d] = await Promise.all([
+    api.get(`/characters/${c.id}`),
+    loadMediaMap(),
+  ]);
+  detail.value = d;
+  if (detail.value) {
+    basicForm.name = detail.value.character.name;
+    basicForm.handle = detail.value.character.handle ?? '';
+    basicForm.status = detail.value.character.status ?? 'ready';
+  }
   detailVisible.value = true;
-  if (firstOpen) activeTab.value = 'identity';
-  void loadMediaMap();
-  // 存在生成中的视角时开启进度轮询
+  if (firstOpen) void loadImageModels();
+  if (initialTab) activeTab.value = initialTab;
+  else if (firstOpen) activeTab.value = 'views';
   if (detail.value?.views.some((v) => v.status === 'generating')) startViewPolling();
 }
 
-/** 简化的新建角色：只填名称 + 上传素材，身份档案由 LLM 识别 */
-const createForm = reactive({
-  name: '',
-  notes: '',
-  files: [] as Array<{ uid: string; key: string; name: string; url: string; raw: File; view_type: CharacterViewType | 'auto' }>,
-  creating: false,
-  recognizing: false,
-  /** 确认入档后连带 AI 生图补齐多视角 */
-  auto_views: true,
-  recognized: null as null | { age_band?: string; gender?: string; stable_appearance?: string; body_features?: string; description?: string; uncertain?: string[] },
-});
-
-/** 上传素材的视角默认分配顺序（第 1 张=正面头像，第 2 张=半身，第 3 张=全身…） */
-const DEFAULT_VIEW_ASSIGN: CharacterViewType[] = ['front_portrait', 'front_half_body', 'full_body', 'three_quarter_left', 'three_quarter_right'];
-
-function autoAssignView(index: number): CharacterViewType | 'auto' {
-  return DEFAULT_VIEW_ASSIGN[index] ?? 'auto';
-}
-
-function openCreate() {
-  createForm.name = '';
-  createForm.notes = '';
-  createForm.files.forEach((f) => URL.revokeObjectURL(f.url));
-  createForm.files = [];
-  createForm.recognized = null;
-  createForm.creating = false;
-  createForm.recognizing = false;
-  createDialog.value = true;
-}
-
-/** 文件签名：用于去重（Element Plus 在 drag 模式下会对同一文件触发两次 on-change） */
-function fileKey(f: { name: string; size: number; lastModified: number }): string {
-  return fileKeyOf(f);
-}
-
-function onFileChange(file: { uid?: number; name?: string; size?: number; lastModified?: number; raw?: File }) {
-  const raw = file.raw;
-  if (!raw) return;
-  if (createForm.files.length >= 9) {
-    ElMessage.warning('最多上传 9 个素材');
+async function saveBasicInfo() {
+  if (!detail.value) return;
+  if (!basicForm.name.trim()) {
+    ElMessage.warning('角色名称不能为空');
     return;
   }
-  const key = fileKey(raw);
-  if (isDuplicateFile(createForm.files, raw)) return; // 去重：同一素材只保留一条
-  createForm.files.push({
-    uid: String(file.uid ?? key),
-    key,
-    name: raw.name,
-    url: URL.createObjectURL(raw),
-    raw,
-    view_type: autoAssignView(createForm.files.length),
-  });
-}
-
-function removeFile(key: string) {
-  const f = createForm.files.find((x) => x.key === key);
-  if (f) URL.revokeObjectURL(f.url);
-  createForm.files = createForm.files.filter((x) => x.key !== key);
-}
-
-/** 创建角色 → 上传素材 → LLM 识别 → 确认入档 */
-async function createCharacter() {
-  if (!createForm.name.trim()) {
-    ElMessage.warning('请输入角色名称');
-    return;
-  }
-  createForm.creating = true;
+  savingBasic.value = true;
   try {
-    // 1) 创建角色（仅名称 + 备注；归属当前项目）
-    const created = await api.post<Character>('/characters', {
-      project_id: projectStore.currentId || null,
-      name: createForm.name.trim(),
-      identity_profile: createForm.notes.trim() ? { identity_notes: createForm.notes.trim() } : {},
+    const updated = await api.patch<Character>(`/characters/${detail.value.character.id}`, {
+      name: basicForm.name.trim(),
+      handle: basicForm.handle.trim() || undefined,
+      status: basicForm.status,
     });
-
-    // 2) 无素材：直接完成
-    if (!createForm.files.length) {
-      ElMessage.success('角色已创建');
-      createDialog.value = false;
-      await load();
-      return;
-    }
-
-    // 3) 上传素材
-    createForm.recognizing = true;
-    const mediaIds: string[] = [];
-    const uploadedViews: Array<{ mediaId: string; viewType: CharacterViewType | 'auto' }> = [];
-    for (const f of createForm.files) {
-      const media = await uploadFile(f.raw);
-      mediaIds.push(media.id);
-      uploadedViews.push({ mediaId: media.id, viewType: f.view_type });
-    }
-
-    // 3.5) 按用户指定的视角建立多视角参考图（正面头像作为 AI 生图锚点）
-    // 未指定视角的素材：第一张默认作为正面头像（锚点），其余忽略
-    let hasPortrait = uploadedViews.some((u) => u.viewType === 'front_portrait');
-    for (const u of uploadedViews) {
-      let viewType = u.viewType;
-      if (viewType === 'auto') {
-        if (hasPortrait) continue;
-        viewType = 'front_portrait';
-        hasPortrait = true;
-      }
-      await api.post(`/characters/${created.id}/views`, {
-        view_type: viewType,
-        media_id: u.mediaId,
-        source: 'upload',
-        is_primary: viewType === 'front_portrait',
-      });
-    }
-
-    // 3.6) 连带 AI 生图补齐缺失视角（与 LLM 识别解耦：有锚点即可派生）
-    let autoViewCount = 0;
-    if (createForm.auto_views) {
-      try {
-        const auto = await api.post<{ count: number }>(`/characters/${created.id}/views/auto-complete`, {});
-        autoViewCount = auto.count;
-      } catch {
-        // 缺少锚点等场景不阻断创建流程（可在详情页手动补齐）
-      }
-    }
-
-    // 4) 提交 LLM 识别
-    const ing = await api.post<{ task_id: string; ingestion: CharacterIngestion }>(
-      `/characters/${created.id}/ingestions`,
-      { source_media_ids: mediaIds, source_type: mediaIds.length > 1 ? 'image_set' : 'image' },
-    );
-
-    // 5) 等待识别完成
-    const task = await waitTask(ing.task_id);
-    if (task.status !== 'Succeeded') {
-      ElMessage.warning(`角色已创建，但素材识别失败：${task.error?.message ?? '未知错误'}`);
-      createDialog.value = false;
-      await load();
-      return;
-    }
-    const result = task.result as {
-      identity_profile?: { age_band?: string; gender?: string; stable_appearance?: string; body_features?: string };
-      description_draft?: string;
-      uncertain?: string[];
-    };
-    createForm.recognized = {
-      ...(result.identity_profile ?? {}),
-      description: result.description_draft,
-      uncertain: result.uncertain ?? [],
-    };
-
-    // 6) 确认入档（参考图 + 身份档案回填），并连带触发多视角 AI 生图
-    const fresh = await api.get<{ ingestions: CharacterIngestion[] }>(`/characters/${created.id}`);
-    const target = fresh.ingestions.find((i) => i.id === ing.ingestion.id) ?? fresh.ingestions.at(-1);
-    const trackIds = target?.candidates.map((c) => c.track_id) ?? [];
-    if (trackIds.length) {
-      const confirmed = await api.post<{ auto_views?: Array<{ view_type: string }> }>(`/ingestions/${target!.id}/confirm`, {
-        confirmed_tracks: trackIds,
-        set_as_identity: true,
-        apply_profile: true,
-        // 视角补齐已在 3.6 步触发，这里避免重复提交
-        auto_views: false,
-      });
-      autoViewCount += confirmed.auto_views?.length ?? 0;
-    }
-    if (autoViewCount > 0) {
-      ElMessage.success(`角色已创建，已提交 ${autoViewCount} 个多视角参考图 AI 生成任务`);
-    } else {
-      ElMessage.success('角色已创建，身份档案由 AI 识别填入（可在详情页修改）');
-    }
-    createDialog.value = false;
+    detail.value.character = updated;
+    ElMessage.success('角色信息已更新');
     await load();
-    const freshChar = (await api.get<ListResult<Character>>('/characters')).items.find((c) => c.id === created.id);
-    if (freshChar) await openDetail(freshChar);
-    if (autoViewCount > 0) {
-      activeTab.value = 'views';
-      ElMessage.info('多视角参考图正在生成中，可在「多视角参考图」页签查看进度');
-    }
   } catch (e) {
     ElMessage.error((e as Error).message);
   } finally {
-    createForm.creating = false;
-    createForm.recognizing = false;
+    savingBasic.value = false;
   }
 }
 
-/** 轮询任务直到结束 */
-async function waitTask(taskId: string): Promise<{ status: string; result?: unknown; error?: { message?: string } }> {
-  for (let i = 0; i < 200; i++) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const t = await api.get<{ status: string; result?: unknown; error?: { message?: string } }>(`/tasks/${taskId}`);
-    if (['Succeeded', 'Failed', 'Cancelled'].includes(t.status)) return t;
-  }
-  throw new Error('识别任务超时');
-}
-
-async function saveIdentity() {
-  if (!detail.value) return;
-  await api.patch(`/characters/${detail.value.character.id}`, { identity_profile: detail.value.character.identity_profile });
-  ElMessage.success('身份资料已保存');
+function openCreate() {
+  void loadImageModels();
+  createDialog.value = true;
 }
 
 async function addLook() {
@@ -323,15 +236,15 @@ async function addLook() {
     return;
   }
   await api.post(`/characters/${detail.value.character.id}/looks`, lookForm);
-  ElMessage.success('造型已添加（切换 Look 不创建新角色）');
+  ElMessage.success('造型已添加');
   lookDialog.value = false;
-  await openDetail(detail.value.character);
+  await openDetail(detail.value.character, 'looks');
 }
 
 async function removeLook(l: CharacterLook) {
   try {
     await api.delete(`/looks/${l.id}`);
-    await openDetail(detail.value!.character);
+    await openDetail(detail.value!.character, 'looks');
   } catch (e) {
     ElMessage.error((e as Error).message);
   }
@@ -342,29 +255,28 @@ async function addVoice() {
   await api.post(`/characters/${detail.value.character.id}/voices`, voiceForm);
   ElMessage.success('声音档案已添加');
   voiceDialog.value = false;
-  await openDetail(detail.value.character);
+  await openDetail(detail.value.character, 'voices');
 }
 
 async function removeVoice(v: VoiceProfile) {
   await api.delete(`/voices/${v.id}`);
-  await openDetail(detail.value!.character);
+  await openDetail(detail.value!.character, 'voices');
 }
 
 // ---- 角色参考素材库：多视角标准图 / 表情 / 动作 ----
-
-function viewOf(type: CharacterViewType): CharacterView | undefined {
-  return detail.value?.views.find((v) => v.view_type === type);
-}
 
 function mediaOf(mediaId: string) {
   return mediaMap.value[mediaId];
 }
 
 async function refreshDetail() {
-  if (detail.value) await openDetail(detail.value.character);
+  if (detail.value) {
+    await openDetail(detail.value.character, activeTab.value);
+    await load();
+  }
 }
 
-/** 上传某个视角位的参考图 */
+/** 上传或替换某个视角位的参考图 */
 async function uploadView(type: CharacterViewType, file: File): Promise<boolean> {
   if (!detail.value) return false;
   kitBusy.value = `view:${type}`;
@@ -374,7 +286,7 @@ async function uploadView(type: CharacterViewType, file: File): Promise<boolean>
       view_type: type,
       media_id: media.id,
       source: 'upload',
-      is_primary: type === 'front_portrait',
+      is_primary: type === 'front_portrait' || detail.value.views.length === 0,
     });
     ElMessage.success('参考图已保存');
     await refreshDetail();
@@ -384,31 +296,6 @@ async function uploadView(type: CharacterViewType, file: File): Promise<boolean>
     kitBusy.value = '';
   }
   return false;
-}
-
-/** AI 生成某个视角位的参考图（以已有参考图为锚点，保持人物一致） */
-async function generateView(type: CharacterViewType) {
-  if (!detail.value) return;
-  const slot = VIEW_SLOTS.find((s) => s.key === type);
-  kitBusy.value = `view:${type}`;
-  try {
-    const r = await api.post<{ task_id: string; model: string }>(`/characters/${detail.value.character.id}/views/generate`, {
-      view_type: type,
-      label: slot?.label,
-    });
-    ElMessage.info(`正在生成「${slot?.label}」参考图（${r.model}）…`);
-    const t = await waitTask(r.task_id);
-    if (t.status !== 'Succeeded') {
-      ElMessage.error(t.error?.message ?? '生成失败');
-      return;
-    }
-    ElMessage.success('参考图已生成');
-    await refreshDetail();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    kitBusy.value = '';
-  }
 }
 
 async function setPrimaryView(v: CharacterView) {
@@ -426,7 +313,7 @@ async function removeView(v: CharacterView) {
   }
 }
 
-/** 一键补齐缺失视角（AI 生图，以正面头像为锚点） */
+/** 一键补齐缺失视角（AI 生图，以正面头像/已有参考图为锚点） */
 async function autoCompleteViews() {
   if (!detail.value) return;
   kitBusy.value = 'auto-views';
@@ -447,15 +334,15 @@ let viewTimer: number | null = null;
 function startViewPolling() {
   if (viewTimer) return;
   viewTimer = window.setInterval(async () => {
-    if (!detail.value) {
+    if (!detail.value || !detailVisible.value) {
       stopViewPolling();
       return;
     }
-    const pending = detail.value.views.some((v) => v.status === 'generating');
     await refreshDetail();
-    if (!pending) {
+    const stillPending = detail.value?.views.some((v) => v.status === 'generating') ?? false;
+    if (!stillPending) {
       stopViewPolling();
-      ElMessage.success('多视角参考图生成完成');
+      ElMessage.success('视角参考图已更新');
     }
   }, 3000);
 }
@@ -466,187 +353,6 @@ function stopViewPolling() {
   }
 }
 onBeforeUnmount(() => stopViewPolling());
-
-/** 上传表情图 */
-async function uploadExpression(file: File): Promise<boolean> {
-  if (!detail.value) return false;
-  if (!exprForm.label.trim()) {
-    ElMessage.warning('请先填写表情标签（如：微笑）');
-    return false;
-  }
-  kitBusy.value = 'expr';
-  try {
-    const media = await uploadFile(file);
-    await api.post(`/characters/${detail.value.character.id}/expressions`, {
-      label: exprForm.label.trim(),
-      media_id: media.id,
-      prompt: exprForm.prompt || undefined,
-      source: 'upload',
-    });
-    exprForm.label = '';
-    exprForm.prompt = '';
-    ElMessage.success('表情素材已添加');
-    await refreshDetail();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    kitBusy.value = '';
-  }
-  return false;
-}
-
-/** AI 生成表情图（脸部表情特写） */
-async function generateExpression() {
-  if (!detail.value) return;
-  if (!exprForm.label.trim()) {
-    ElMessage.warning('请先填写表情标签（如：微笑）');
-    return;
-  }
-  kitBusy.value = 'expr';
-  try {
-    const r = await api.post<{ task_id: string; model: string }>(`/characters/${detail.value.character.id}/expressions/generate`, {
-      label: exprForm.label.trim(),
-      prompt: exprForm.prompt || undefined,
-    });
-    ElMessage.info(`正在生成「${exprForm.label}」表情图（${r.model}）…`);
-    const t = await waitTask(r.task_id);
-    if (t.status !== 'Succeeded') {
-      ElMessage.error(t.error?.message ?? '生成失败');
-      return;
-    }
-    exprForm.label = '';
-    exprForm.prompt = '';
-    ElMessage.success('表情图已生成');
-    await refreshDetail();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    kitBusy.value = '';
-  }
-}
-
-async function removeExpression(e: CharacterExpression) {
-  try {
-    await api.delete(`/expressions/${e.id}`);
-    await refreshDetail();
-  } catch (err) {
-    ElMessage.error((err as Error).message);
-  }
-}
-
-/** 上传动作视频 */
-async function uploadAction(file: File): Promise<boolean> {
-  if (!detail.value) return false;
-  if (!actForm.label.trim()) {
-    ElMessage.warning('请先填写动作标签（如：走路）');
-    return false;
-  }
-  kitBusy.value = 'act';
-  try {
-    const media = await uploadFile(file);
-    await api.post(`/characters/${detail.value.character.id}/actions`, {
-      label: actForm.label.trim(),
-      media_id: media.id,
-      prompt: actForm.prompt || undefined,
-      duration: actForm.duration || undefined,
-      source: 'upload',
-    });
-    actForm.label = '';
-    actForm.prompt = '';
-    ElMessage.success('动作素材已添加');
-    await refreshDetail();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    kitBusy.value = '';
-  }
-  return false;
-}
-
-/** AI 生成动作视频（以角色多视角参考图为主体：多视角 → 动作姿态首帧 → 动作视频） */
-async function generateAction() {
-  if (!detail.value) return;
-  if (!actForm.label.trim()) {
-    ElMessage.warning('请先填写动作标签（如：走路）');
-    return;
-  }
-  const viewCount = detail.value.views.filter((v) => v.media_id).length;
-  if (!viewCount) {
-    ElMessage.warning('请先上传/生成角色多视角参考图，动作视频需要以角色视角图为输入');
-    return;
-  }
-  kitBusy.value = 'act';
-  try {
-    const r = await api.post<{ task_id: string; model: string; duration: number }>(`/characters/${detail.value.character.id}/actions/generate`, {
-      label: actForm.label.trim(),
-      prompt: actForm.prompt || undefined,
-      duration: actForm.duration || undefined,
-    });
-    ElMessage.info(`正在根据 ${viewCount} 张视角参考图生成「${actForm.label}」动作视频（${r.model}，${r.duration}s）…`);
-    const t = await waitTask(r.task_id);
-    if (t.status !== 'Succeeded') {
-      ElMessage.error(t.error?.message ?? '生成失败');
-      return;
-    }
-    actForm.label = '';
-    actForm.prompt = '';
-    ElMessage.success('动作视频已生成');
-    await refreshDetail();
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    kitBusy.value = '';
-  }
-}
-
-async function removeAction(a: CharacterAction) {
-  try {
-    await api.delete(`/actions/${a.id}`);
-    await refreshDetail();
-  } catch (err) {
-    ElMessage.error((err as Error).message);
-  }
-}
-
-/** 上传图片/视频 -> 触发导入解析（抽取人物候选） */
-async function uploadAndIngest(file: File) {
-  if (!detail.value) return false;
-  uploadLoading.value = true;
-  try {
-    const media = await uploadFile(file);
-    const r = await api.post<{ task_id: string; ingestion: CharacterIngestion }>(`/characters/${detail.value.character.id}/ingestions`, {
-      source_media_ids: [media.id],
-      source_type: media.media_type === 'video' ? 'video' : 'image',
-    });
-    ingestTaskId.value = r.task_id;
-    ElMessage.success('解析任务已启动（人物检测/轨迹/描述草稿），请稍后刷新查看候选');
-    await openDetail(detail.value.character);
-    // 轮询解析状态
-    const timer = setInterval(async () => {
-      if (!detail.value) {
-        clearInterval(timer);
-        return;
-      }
-      await openDetail(detail.value.character);
-      const ing = detail.value.ingestions.find((i) => i.id === r.ingestion.id);
-      if (ing && ['done', 'review', 'failed'].includes(ing.status)) {
-        clearInterval(timer);
-        activeTab.value = 'ingest';
-      }
-    }, 2500);
-  } catch (e) {
-    ElMessage.error((e as Error).message);
-  } finally {
-    uploadLoading.value = false;
-  }
-  return false;
-}
-
-async function confirmCandidate(ing: CharacterIngestion, trackId: string) {
-  await api.post(`/ingestions/${ing.id}/confirm`, { confirmed_tracks: [trackId], set_as_identity: true });
-  ElMessage.success('候选已确认，参考帧写入角色身份版本');
-  await openDetail(detail.value!.character);
-}
 
 async function removeCharacter(c: Character) {
   await ElMessageBox.confirm(`删除角色「${c.name}」？将检查镜头与画布引用。`, '确认', { type: 'warning' });
@@ -662,88 +368,254 @@ async function removeCharacter(c: Character) {
 function statusTag(s: string): string {
   return { ready: 'success', draft: 'info', archived: 'warning' }[s] ?? 'info';
 }
+
+function statusLabel(s: string): string {
+  return ({ ready: '可用', draft: '草稿', archived: '已归档' }[s] ?? s) || '未设置';
+}
+
+function formatHandle(handle?: string): string {
+  if (!handle) return '未设置 Handle';
+  return handle.startsWith('@') ? handle : `@${handle}`;
+}
+
+function resetCharacterFilters() {
+  searchQuery.value = '';
+  statusFilter.value = 'all';
+}
 </script>
 
 <template>
   <div>
     <div class="page-title">
       <h2>角色管理</h2>
-      <el-button type="primary" @click="openCreate" :disabled="!projectStore.currentId"><el-icon><Plus /></el-icon>&nbsp;新建角色</el-button>
+      <el-button type="primary" @click="openCreate" :disabled="!projectStore.currentId">
+        <el-icon><Plus /></el-icon>&nbsp;新建角色
+      </el-button>
     </div>
 
-    <el-alert v-if="!projectStore.currentId" type="warning" :closable="false" style="margin-bottom: 14px"
-      title="尚未选择项目" description="角色归属于项目。请在右上角选择当前项目，或先到「项目管理」新建项目。" />
-    <el-alert v-else type="info" :closable="false" style="margin-bottom: 14px"
+    <el-alert
+      v-if="!projectStore.currentId"
+      type="warning"
+      :closable="false"
+      style="margin-bottom: 14px"
+      title="尚未选择项目"
+      description="角色归属于项目。请在右上角选择当前项目，或先到「项目管理」新建项目。"
+    />
+    <el-alert
+      v-else
+      type="info"
+      :closable="false"
+      style="margin-bottom: 14px"
       :title="`当前项目：${projectStore.current?.name ?? ''} · ${projectStore.currentTypeLabel}`"
-      description="数据分层：Identity（稳定身份）→ Look/Outfit（服装造型，切换不新建角色）→ State（镜头级短期状态）→ Voice（声音与授权）。" />
+      description="角色以可视化参考素材为核心：维护「多视角参考图」「表情图集」与「基础动作视频」，供导演台结合剧本精准生成一致视频。"
+    />
 
-    <div class="wb-card">
-      <el-table v-loading="loading" :data="characters" @row-click="openDetail" style="cursor: pointer">
-        <el-table-column prop="name" label="角色" min-width="140" />
-        <el-table-column prop="handle" label="Handle" width="110" />
-        <el-table-column label="身份特征" min-width="240">
-          <template #default="{ row }">{{ row.identity_profile?.stable_appearance || '—' }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="90">
-          <template #default="{ row }"><el-tag size="small" :type="statusTag(row.status)">{{ row.status }}</el-tag></template>
-        </el-table-column>
-        <el-table-column label="操作" width="100" fixed="right">
-          <template #default="{ row }">
-            <el-button size="small" text type="danger" @click.stop="removeCharacter(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
+    <section v-if="projectStore.currentId" class="character-directory">
+      <div class="character-toolbar wb-card">
+        <div class="character-toolbar-copy">
+          <div class="character-eyebrow">CHARACTER VISUAL KIT</div>
+          <h3>项目角色素材库</h3>
+          <p>按角色名、Handle、表情或动作标签检索，点击角色管理多视角参考图、表情与基础动作。</p>
+        </div>
+        <div class="character-filters">
+          <el-input
+            v-model="searchQuery"
+            clearable
+            class="character-search"
+            placeholder="搜索角色名、Handle、表情或动作"
+            aria-label="搜索角色"
+          />
+          <el-select v-model="statusFilter" class="character-status-filter" aria-label="按角色状态筛选">
+            <el-option label="全部状态" value="all" />
+            <el-option label="可用" value="ready" />
+            <el-option label="草稿" value="draft" />
+            <el-option label="已归档" value="archived" />
+          </el-select>
+        </div>
+      </div>
 
-    <el-drawer v-model="detailVisible" :title="`角色档案：${detail?.character.name ?? ''}`" size="760">
+      <div class="character-stat-grid" aria-label="角色统计">
+        <div class="character-stat-card">
+          <span>项目角色</span>
+          <strong>{{ roleStats.total }}</strong>
+          <small>当前项目角色数（可用 {{ roleStats.ready }}）</small>
+        </div>
+        <div class="character-stat-card is-ready">
+          <span>参考图齐备</span>
+          <strong>{{ roleStats.enough }}</strong>
+          <small>多角度 + 全身齐备，适合复杂动作镜头</small>
+        </div>
+        <div class="character-stat-card is-kit">
+          <span>素材总计</span>
+          <strong>{{ roleStats.totalViews }} / {{ roleStats.totalExprs }} / {{ roleStats.totalActs }}</strong>
+          <small>多视角图 {{ roleStats.totalViews }} 张 · 表情 {{ roleStats.totalExprs }} 个 · 动作 {{ roleStats.totalActs }} 个</small>
+        </div>
+      </div>
+
+      <div class="wb-card character-table-card">
+        <div class="character-table-heading">
+          <div>
+            <strong>角色列表</strong>
+            <span>显示 {{ filteredCharacters.length }} / {{ characters.length }} 个角色</span>
+          </div>
+          <el-button v-if="searchQuery || statusFilter !== 'all'" text @click="resetCharacterFilters">清除筛选</el-button>
+        </div>
+
+        <el-table
+          v-if="filteredCharacters.length > 0 || loading"
+          v-loading="loading"
+          :data="filteredCharacters"
+          @row-click="(row: Character) => openDetail(row)"
+          style="cursor: pointer"
+        >
+          <el-table-column label="角色" min-width="190">
+            <template #default="{ row }">
+              <div class="character-avatar-row">
+                <div class="character-avatar">
+                  <img
+                    v-if="row.kit_summary?.primary_storage_uri"
+                    :src="mediaUrl(row.kit_summary.primary_storage_uri) ?? ''"
+                    :alt="row.name"
+                  />
+                  <span v-else>{{ (row.name || '?').slice(0, 1) }}</span>
+                </div>
+                <div class="character-name-cell">
+                  <strong>{{ row.name }}</strong>
+                  <span>{{ formatHandle(row.handle) }}</span>
+                </div>
+              </div>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="多视角参考图" min-width="165">
+            <template #default="{ row }">
+              <div class="kit-metric-cell">
+                <strong>{{ row.kit_summary?.view_count ?? 0 }} / {{ VIEW_SLOTS.length }} 张</strong>
+                <el-tag size="small" :type="readinessTag(row.kit_summary?.readiness_level)">
+                  {{ readinessLabel(row.kit_summary?.readiness_level) }}
+                </el-tag>
+              </div>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="表情" min-width="190">
+            <template #default="{ row }">
+              <div class="kit-tags-cell">
+                <template v-if="row.kit_summary?.expression_labels?.length">
+                  <el-tag
+                    v-for="label in row.kit_summary.expression_labels.slice(0, 4)"
+                    :key="label"
+                    size="small"
+                    effect="plain"
+                  >{{ label }}</el-tag>
+                  <span v-if="row.kit_summary.expression_labels.length > 4" class="kit-more">
+                    +{{ row.kit_summary.expression_labels.length - 4 }}
+                  </span>
+                </template>
+                <span v-else class="text-dim" style="font-size: 12px">未添加表情</span>
+              </div>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="基础动作" min-width="190">
+            <template #default="{ row }">
+              <div class="kit-tags-cell">
+                <template v-if="row.kit_summary?.action_labels?.length">
+                  <el-tag
+                    v-for="label in row.kit_summary.action_labels.slice(0, 4)"
+                    :key="label"
+                    size="small"
+                    type="primary"
+                    effect="plain"
+                  >{{ label }}</el-tag>
+                  <span v-if="row.kit_summary.action_labels.length > 4" class="kit-more">
+                    +{{ row.kit_summary.action_labels.length - 4 }}
+                  </span>
+                </template>
+                <span v-else class="text-dim" style="font-size: 12px">未添加动作</span>
+              </div>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="状态" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="statusTag(row.status)">{{ statusLabel(row.status) }}</el-tag>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="操作" width="145" fixed="right">
+            <template #default="{ row }">
+              <el-button size="small" text type="primary" @click.stop="openDetail(row, 'views')">管理素材</el-button>
+              <el-button size="small" text type="danger" @click.stop="removeCharacter(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div v-if="!loading && filteredCharacters.length === 0" class="character-empty">
+          <strong>{{ characters.length ? '没有找到匹配的角色' : '当前项目还没有角色' }}</strong>
+          <span>{{ characters.length ? '调整搜索词或状态筛选后再试。' : '新建角色并上传多视角图片、表情与动作素材后，即可在导演台直接引用生成视频。' }}</span>
+          <el-button v-if="characters.length" text type="primary" @click="resetCharacterFilters">清除筛选条件</el-button>
+          <el-button v-else type="primary" @click="openCreate">新建第一个角色</el-button>
+        </div>
+      </div>
+    </section>
+    <el-empty v-else description="选择一个项目后，角色素材库将按项目展示。" />
+
+    <!-- 角色素材管理抽屉（去除了身份描述与版本信息，直达多视角图 / 表情 / 动作） -->
+    <el-drawer v-model="detailVisible" :title="`角色素材管理：${detail?.character.name ?? ''}`" size="780">
       <template v-if="detail">
-        <el-tabs v-model="activeTab">
-          <el-tab-pane label="身份 Identity" name="identity">
-            <el-form label-width="90" size="small">
-              <el-form-item label="年龄段"><el-input v-model="detail.character.identity_profile.age_band" placeholder="约20-30岁（仅供造型参考，非身份判断）" /></el-form-item>
-              <el-form-item label="性别"><el-input v-model="detail.character.identity_profile.gender" style="width: 160px" /></el-form-item>
-              <el-form-item label="稳定外观"><el-input v-model="detail.character.identity_profile.stable_appearance" type="textarea" :rows="2" /></el-form-item>
-              <el-form-item label="体型特征"><el-input v-model="detail.character.identity_profile.body_features" /></el-form-item>
-              <el-form-item label="身份备注"><el-input v-model="detail.character.identity_profile.identity_notes" type="textarea" :rows="2" /></el-form-item>
-              <el-form-item><el-button type="primary" size="small" @click="saveIdentity">保存身份资料</el-button></el-form-item>
-            </el-form>
-            <div class="wb-card" style="margin-top: 6px">
-              <h3>身份版本</h3>
-              <el-table :data="detail.versions" size="small">
-                <el-table-column prop="version" label="v" width="60" />
-                <el-table-column prop="description" label="描述" min-width="200" />
-                <el-table-column label="参考图" width="90">
-                  <template #default="{ row }">{{ row.identity_refs.length }} 张</template>
-                </el-table-column>
-                <el-table-column prop="status" label="状态" width="90" />
-              </el-table>
-            </div>
-          </el-tab-pane>
+        <!-- 顶部精简信息栏：仅保留名称、Handle、状态与镜头引用计数 -->
+        <div class="drawer-basic-bar">
+          <el-input v-model="basicForm.name" size="small" placeholder="角色名称" style="width: 170px" />
+          <el-input v-model="basicForm.handle" size="small" placeholder="@handle（可选）" style="width: 140px" />
+          <el-select v-model="basicForm.status" size="small" style="width: 96px">
+            <el-option label="可用" value="ready" />
+            <el-option label="草稿" value="draft" />
+            <el-option label="已归档" value="archived" />
+          </el-select>
+          <el-button size="small" type="primary" plain :loading="savingBasic" @click="saveBasicInfo">保存</el-button>
+          <div style="flex: 1" />
+          <span class="shot-ref-badge">被 {{ detail.shot_refs }} 个镜头引用</span>
+        </div>
 
+        <el-tabs v-model="activeTab">
+          <!-- Tab 1: 多视角参考图 -->
           <el-tab-pane :label="`多视角参考图 (${detail.views.length})`" name="views">
-            <!-- 参考充分度：单张正面图可动起来；复杂动作建议 5 张以上且含全身与多角度 -->
             <div class="wb-card" style="margin-bottom: 12px; padding: 12px">
               <div class="kit-readiness">
-                <el-tag size="small" :type="readinessTag(detail.readiness)">{{ readinessLabel(detail.readiness) }}</el-tag>
+                <el-tag size="small" :type="readinessTag(detail.readiness.level)">{{ readinessLabel(detail.readiness.level) }}</el-tag>
                 <span>{{ detail.readiness.advice }}</span>
                 <div style="flex: 1" />
                 <el-button
-                  size="small" type="primary" plain
+                  size="small"
+                  type="primary"
+                  plain
                   :loading="kitBusy === 'auto-views'"
-                  :disabled="!detail.views.some((v) => v.view_type === 'front_portrait' && v.media_id)"
+                  :disabled="!detail.views.some((v) => v.media_id)"
                   @click="autoCompleteViews"
                 >
                   <el-icon><MagicStick /></el-icon>&nbsp;一键补齐缺失视角（AI 生图）
                 </el-button>
               </div>
               <div class="kit-checklist">
-                <span :class="detail.readiness.view_count >= 5 ? 'ok' : 'miss'">参考图 {{ detail.readiness.view_count }} 张{{ detail.readiness.view_count >= 5 ? ' ✓' : '（建议 ≥5）' }}</span>
-                <span :class="detail.readiness.has_multi_angle ? 'ok' : 'miss'">多角度 {{ detail.readiness.has_multi_angle ? '✓' : '✗（缺 45°/侧面）' }}</span>
-                <span :class="detail.readiness.has_full_body ? 'ok' : 'miss'">全身图 {{ detail.readiness.has_full_body ? '✓' : '✗（动作镜头需要）' }}</span>
-                <span :class="detail.readiness.expression_count ? 'ok' : 'miss'">表情 {{ detail.readiness.expression_count }} 个</span>
-                <span :class="detail.readiness.action_count ? 'ok' : 'miss'">动作 {{ detail.readiness.action_count }} 个</span>
+                <span :class="detail.readiness.view_count >= 5 ? 'ok' : 'miss'">
+                  多视角图 {{ detail.readiness.view_count }} 张{{ detail.readiness.view_count >= 5 ? ' ✓' : '（建议 ≥5）' }}
+                </span>
+                <span :class="detail.readiness.has_multi_angle ? 'ok' : 'miss'">
+                  多角度 {{ detail.readiness.has_multi_angle ? '✓' : '✗（缺 45°/侧面）' }}
+                </span>
+                <span :class="detail.readiness.has_full_body ? 'ok' : 'miss'">
+                  全身图 {{ detail.readiness.has_full_body ? '✓' : '✗（动作镜头需要）' }}
+                </span>
+                <span :class="detail.readiness.expression_count ? 'ok' : 'miss'">
+                  表情 {{ detail.readiness.expression_count }} 个
+                </span>
+                <span :class="detail.readiness.action_count ? 'ok' : 'miss'">
+                  动作 {{ detail.readiness.action_count }} 个
+                </span>
               </div>
             </div>
+
             <div class="kit-grid">
               <div v-for="slot in VIEW_SLOTS" :key="slot.key" class="kit-tile">
                 <div class="kit-tile-head">
@@ -752,37 +624,61 @@ function statusTag(s: string): string {
                   <el-tag v-else-if="viewsByType[slot.key]?.status === 'generating'" size="small" type="warning">生成中</el-tag>
                   <el-tag v-else-if="viewsByType[slot.key]?.status === 'failed'" size="small" type="danger">失败</el-tag>
                 </div>
+
                 <template v-if="viewsByType[slot.key]?.media_id">
-                  <MediaPreview
-                    :storage-uri="mediaOf(viewsByType[slot.key]!.media_id!)?.storage_uri"
-                    media-type="image"
-                    width="100%"
-                    height="120px"
-                  />
+                  <div class="view-preview-wrap">
+                    <MediaPreview
+                      :storage-uri="mediaOf(viewsByType[slot.key]!.media_id!)?.storage_uri"
+                      media-type="image"
+                      width="100%"
+                      height="120px"
+                    />
+                    <div v-if="viewsByType[slot.key]?.status === 'generating'" class="view-regen-mask">
+                      <el-icon class="is-loading" :size="18"><Loading /></el-icon>
+                      <span>重新生成中…</span>
+                    </div>
+                  </div>
+                  <div v-if="viewsByType[slot.key]?.status === 'failed'" class="view-inline-err">
+                    上次重生成失败：{{ viewsByType[slot.key]?.error ?? '未知错误' }}
+                  </div>
                   <div class="kit-tile-foot">
-                    <span class="name">{{ viewsByType[slot.key]!.source === 'ai_generated' ? 'AI 生成' : '上传' }}</span>
-                    <el-button size="small" text @click="setPrimaryView(viewsByType[slot.key]!)">设为主图</el-button>
-                    <el-button size="small" text type="danger" @click="removeView(viewsByType[slot.key]!)">删除</el-button>
+                    <el-button
+                      size="small"
+                      text
+                      type="primary"
+                      :disabled="viewsByType[slot.key]?.status === 'generating'"
+                      @click="openRegenView(slot)"
+                    >调整重生成</el-button>
+                    <el-upload :show-file-list="false" accept="image/*" :before-upload="(f: File) => uploadView(slot.key, f)">
+                      <el-button size="small" text>替换</el-button>
+                    </el-upload>
+                    <el-button v-if="!viewsByType[slot.key]!.is_primary" size="small" text @click="setPrimaryView(viewsByType[slot.key]!)">
+                      主图
+                    </el-button>
+                    <el-button size="small" text type="danger" @click="removeView(viewsByType[slot.key]!)">删</el-button>
                   </div>
                 </template>
+
                 <template v-else-if="viewsByType[slot.key]?.status === 'generating'">
                   <div class="kit-tile slot-empty" style="min-height: 120px">
                     <el-icon class="is-loading" :size="18"><Loading /></el-icon>
                     <div style="margin-top: 6px">AI 正在生成…</div>
-                    <div style="margin-top: 2px; font-size: 11px">以正面头像为锚点派生</div>
+                    <div style="margin-top: 2px; font-size: 11px">以主参考图为锚点派生</div>
                   </div>
                   <div class="kit-tile-foot"><span class="name">排队 / 生成中</span></div>
                 </template>
+
                 <template v-else-if="viewsByType[slot.key]?.status === 'failed'">
                   <div class="kit-tile slot-empty" style="min-height: 120px; color: var(--wb-danger)">
                     <div>生成失败</div>
                     <div style="margin-top: 4px; font-size: 11px">{{ viewsByType[slot.key]?.error ?? '未知错误' }}</div>
                   </div>
                   <div class="kit-tile-foot">
-                    <el-button size="small" text type="primary" @click="autoCompleteViews">重试补齐</el-button>
+                    <el-button size="small" text type="primary" @click="openRegenView(slot)">调整重生成</el-button>
                     <el-button size="small" text type="danger" @click="removeView(viewsByType[slot.key]!)">删除</el-button>
                   </div>
                 </template>
+
                 <template v-else>
                   <div class="kit-tile slot-empty">
                     <div>{{ slot.hint }}</div>
@@ -793,87 +689,57 @@ function statusTag(s: string): string {
                       <el-button size="small" :loading="kitBusy === `view:${slot.key}`">上传</el-button>
                     </el-upload>
                     <el-button
-                      size="small" type="primary" plain
+                      size="small"
+                      type="primary"
+                      plain
                       :loading="kitBusy === `view:${slot.key}`"
-                      :disabled="!detail.views.some((v) => v.view_type === 'front_portrait' && v.media_id)"
-                      @click="generateView(slot.key)"
+                      @click="openRegenView(slot)"
                     >AI 生成</el-button>
                   </div>
                 </template>
               </div>
             </div>
-            <div style="font-size: 11px; color: var(--wb-text-faint); margin-top: 10px">
-              这些参考图会在镜头首帧/尾帧与镜头视频生成时作为「身份参考图」注入，用于保持人物、服装与画风一致。
+
+            <div style="font-size: 11.5px; color: var(--wb-text-faint); margin-top: 10px">
+              导演台生成分镜图与镜头视频时，会自动按优先级（正面头像 → 全身 → 左右 45° → 侧面 → 半身）注入角色多视角参考图，保持人物外观与画风一致。
             </div>
           </el-tab-pane>
 
+          <!-- Tab 2: 表情（仅针对主图脸部生成，支持手动从多视角图截取脸部主图 + 表情参考图 + 详细提示词设计） -->
           <el-tab-pane :label="`表情 (${detail.expressions.length})`" name="expressions">
-            <div class="toolbar">
-              <el-input v-model="exprForm.label" placeholder="表情标签，如：微笑" style="width: 170px" />
-              <el-input v-model="exprForm.prompt" placeholder="补充提示词（可选）" style="width: 230px" />
-              <el-upload :show-file-list="false" accept="image/*" :before-upload="uploadExpression">
-                <el-button size="small" :loading="kitBusy === 'expr'"><el-icon><Upload /></el-icon>&nbsp;上传表情图</el-button>
-              </el-upload>
-              <el-button size="small" type="primary" :loading="kitBusy === 'expr'" @click="generateExpression">
-                <el-icon><MagicStick /></el-icon>&nbsp;AI 生成表情图
-              </el-button>
-            </div>
-            <div class="kit-presets">
-              <el-tag v-for="p in EXPR_PRESETS" :key="p" size="small" effect="plain" @click="exprForm.label = p">{{ p }}</el-tag>
-            </div>
-            <div v-if="!detail.expressions.length" style="font-size: 12px; color: var(--wb-text-faint)">
-              还没有表情素材。上传或 AI 生成后，在导演台的镜头里为角色选择表情，生成时会作为表情参考图注入。
-            </div>
-            <div class="kit-grid">
-              <div v-for="e in detail.expressions" :key="e.id" class="kit-tile">
-                <MediaPreview :storage-uri="mediaOf(e.media_id)?.storage_uri" media-type="image" width="100%" height="120px" />
-                <div class="kit-tile-foot">
-                  <span class="name">{{ e.label }}</span>
-                  <el-tag size="small" effect="plain">{{ e.source === 'ai_generated' ? 'AI' : '上传' }}</el-tag>
-                  <el-button size="small" text type="danger" @click="removeExpression(e)">删除</el-button>
-                </div>
-              </div>
-            </div>
+            <ExpressionStudioPanel
+              :character="detail.character"
+              :views="detail.views"
+              :expressions="detail.expressions"
+              :media-map="mediaMap"
+              :image-models="imageModels"
+              :default-model-id="projectStore.bindingOf('image_gen')"
+              @refresh="refreshDetail"
+            />
           </el-tab-pane>
 
+          <!-- Tab 3: 基础动作（自由组合角色多视角照片 + 表情图片生成动作视频，支持调整重生成） -->
           <el-tab-pane :label="`动作 (${detail.actions.length})`" name="actions">
-            <div class="toolbar">
-              <el-input v-model="actForm.label" placeholder="动作标签，如：走路" style="width: 170px" />
-              <el-input v-model="actForm.prompt" placeholder="补充提示词（可选）" style="width: 200px" />
-              <el-input-number v-model="actForm.duration" :min="1" :max="15" size="small" style="width: 120px" controls-position="right" />
-              <span style="font-size: 12px; color: var(--wb-text-faint)">秒</span>
-              <el-upload :show-file-list="false" accept="video/*" :before-upload="uploadAction">
-                <el-button size="small" :loading="kitBusy === 'act'"><el-icon><Upload /></el-icon>&nbsp;上传动作视频</el-button>
-              </el-upload>
-              <el-button size="small" type="primary" :loading="kitBusy === 'act'" @click="generateAction">
-                <el-icon><MagicStick /></el-icon>&nbsp;AI 生成动作视频
-              </el-button>
-            </div>
-            <div class="kit-presets">
-              <el-tag v-for="p in ACT_PRESETS" :key="p" size="small" effect="plain" @click="actForm.label = p">{{ p }}</el-tag>
-            </div>
-            <div v-if="!detail.actions.length" style="font-size: 12px; color: var(--wb-text-faint)">
-              还没有动作素材。AI 生成时以角色的多视角参考图为输入：先用多视角图生成「动作姿态首帧」，再以该帧生成动作视频（动作文本只描述运动语义）。
-            </div>
-            <div class="kit-grid">
-              <div v-for="a in detail.actions" :key="a.id" class="kit-tile">
-                <MediaPreview :storage-uri="mediaOf(a.media_id)?.storage_uri" media-type="video" width="100%" height="110px" />
-                <div class="kit-tile-foot">
-                  <span class="name">{{ a.label }}</span>
-                  <el-tag size="small" effect="plain">{{ a.source === 'ai_generated' ? 'AI' : '上传' }}</el-tag>
-                  <span v-if="a.duration">{{ a.duration.toFixed(1) }}s</span>
-                  <el-button size="small" text type="danger" @click="removeAction(a)">删除</el-button>
-                </div>
-                <div v-if="a.frame_media_id" style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--wb-text-faint)">
-                  <MediaPreview :storage-uri="mediaOf(a.frame_media_id)?.storage_uri" media-type="image" width="42px" height="56px" />
-                  <span>姿态首帧<br />由 {{ a.reference_media_ids?.length ?? 0 }} 张视角图派生</span>
-                </div>
-              </div>
-            </div>
+            <ActionStudioPanel
+              :character="detail.character"
+              :views="detail.views"
+              :expressions="detail.expressions"
+              :actions="detail.actions"
+              :media-map="mediaMap"
+              :video-models="videoModels"
+              :image-models="imageModels"
+              :default-video-model-id="projectStore.bindingOf('video_gen')"
+              :default-image-model-id="projectStore.bindingOf('image_gen')"
+              @refresh="refreshDetail"
+              @go-tab="(tab) => (activeTab = tab)"
+            />
           </el-tab-pane>
 
+          <!-- Tab 4: 造型 Look -->
           <el-tab-pane :label="`造型 Look (${detail.looks.length})`" name="looks">
-            <el-button type="primary" size="small" style="margin-bottom: 10px" @click="lookDialog = true"><el-icon><Plus /></el-icon>&nbsp;添加造型</el-button>
+            <el-button type="primary" size="small" style="margin-bottom: 10px" @click="lookDialog = true">
+              <el-icon><Plus /></el-icon>&nbsp;添加造型
+            </el-button>
             <el-table :data="detail.looks" size="small">
               <el-table-column prop="name" label="造型" width="120" />
               <el-table-column prop="hair" label="发型" min-width="110" />
@@ -881,13 +747,18 @@ function statusTag(s: string): string {
               <el-table-column prop="accessories" label="配饰" min-width="140" />
               <el-table-column prop="valid_story_range" label="剧情区间" width="110" />
               <el-table-column label="操作" width="80">
-                <template #default="{ row }"><el-button size="small" text type="danger" @click="removeLook(row)">删除</el-button></template>
+                <template #default="{ row }">
+                  <el-button size="small" text type="danger" @click="removeLook(row)">删除</el-button>
+                </template>
               </el-table-column>
             </el-table>
           </el-tab-pane>
 
+          <!-- Tab 5: 声音 Voice -->
           <el-tab-pane :label="`声音 Voice (${detail.voices.length})`" name="voices">
-            <el-button type="primary" size="small" style="margin-bottom: 10px" @click="voiceDialog = true"><el-icon><Plus /></el-icon>&nbsp;添加声音档案</el-button>
+            <el-button type="primary" size="small" style="margin-bottom: 10px" @click="voiceDialog = true">
+              <el-icon><Plus /></el-icon>&nbsp;添加声音档案
+            </el-button>
             <el-table :data="detail.voices" size="small">
               <el-table-column prop="language" label="语言" width="90" />
               <el-table-column prop="style_notes" label="音色说明" min-width="260" />
@@ -897,143 +768,40 @@ function statusTag(s: string): string {
                 </template>
               </el-table-column>
               <el-table-column label="操作" width="80">
-                <template #default="{ row }"><el-button size="small" text type="danger" @click="removeVoice(row)">删除</el-button></template>
+                <template #default="{ row }">
+                  <el-button size="small" text type="danger" @click="removeVoice(row)">删除</el-button>
+                </template>
               </el-table-column>
             </el-table>
           </el-tab-pane>
-
-          <el-tab-pane label="导入解析" name="ingest">
-            <el-upload :show-file-list="false" accept="image/*,video/*" :before-upload="uploadAndIngest">
-              <el-button type="primary" size="small" :loading="uploadLoading">
-                <el-icon><Upload /></el-icon>&nbsp;上传图片/视频抽取人物候选
-              </el-button>
-            </el-upload>
-            <div v-if="detail.ingestions.length === 0" style="color: var(--wb-text-dim); font-size: 12px; margin-top: 10px">
-              上传后自动：抽帧 → 人物检测/跟踪 → 描述草稿（不确定项标记"待确认"）→ 人工确认后写入身份版本。
-            </div>
-            <div v-for="ing in detail.ingestions" :key="ing.id" class="wb-card" style="margin-top: 12px; padding: 10px">
-              <div style="display: flex; justify-content: space-between; margin-bottom: 8px">
-                <span style="font-size: 12px">{{ ing.source_type }} 导入 · {{ new Date(ing.created_at).toLocaleString('zh-CN') }}</span>
-                <el-tag size="small">{{ ing.status }}</el-tag>
-              </div>
-              <div v-for="cand in ing.candidates" :key="cand.track_id" style="border: 1px solid var(--wb-border); border-radius: 8px; padding: 10px; margin-bottom: 8px">
-                <div style="display: flex; justify-content: space-between; align-items: center">
-                  <b style="font-size: 13px">{{ cand.track_id }}（置信度 {{ Math.round(cand.confidence * 100) }}%）</b>
-                  <el-button size="small" type="primary" :disabled="cand.confirmed" @click="confirmCandidate(ing, cand.track_id)">
-                    {{ cand.confirmed ? '已确认' : '确认并入档案' }}
-                  </el-button>
-                </div>
-                <div style="font-size: 12px; margin: 6px 0">{{ cand.description_draft }}</div>
-                <div style="font-size: 11px; color: var(--wb-text-dim)">待确认：{{ cand.uncertain.join('、') }}</div>
-                <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap">
-                  <MediaPreview
-                    v-for="m in cand.ref_media_ids"
-                    :key="m"
-                    :storage-uri="mediaMap[m]?.storage_uri"
-                    :media-type="mediaMap[m]?.media_type ?? 'image'"
-                    width="90px"
-                    height="64px"
-                  />
-                </div>
-              </div>
-            </div>
-          </el-tab-pane>
         </el-tabs>
-        <div style="margin-top: 10px; color: var(--wb-text-dim); font-size: 12px">
-          被引用情况：{{ detail.shot_refs }} 个镜头使用此角色
-        </div>
       </template>
     </el-drawer>
 
-    <el-dialog v-model="createDialog" title="新建角色" width="520">
-      <el-form label-width="90" size="small" label-position="top">
-        <el-form-item label="名称">
-          <el-input v-model="createForm.name" placeholder="给角色起个名字，如：奶龙" />
-        </el-form-item>
+    <!-- 新建角色弹窗：支持大段文字描述 / 多参考图生图 / 选模型 / 多次生成选主图 / 创建后按主图派生多视角 -->
+    <CharacterCreateDialog
+      v-model:visible="createDialog"
+      :project-id="projectStore.currentId"
+      :image-models="imageModels"
+      :default-model-id="projectStore.bindingOf('image_gen')"
+      @created="onCharacterCreated"
+    />
 
-        <el-form-item label="素材（可选）">
-          <el-upload
-            :show-file-list="false"
-            accept="image/*,video/*"
-            :multiple="true"
-            :auto-upload="false"
-            :disabled="createForm.creating"
-            :on-change="onFileChange"
-            drag>
-            <div style="padding: 14px 10px; color: var(--wb-text-dim); font-size: 12px">
-              <el-icon style="margin-right: 4px"><Upload /></el-icon>
-              拖拽图片 / 视频到此处，或<span style="color: #5b8cff">点击选择</span>
-              <div style="margin-top: 4px; font-size: 11px">上传后由 AI 自动识别年龄段、性别、稳定外观与体型（可稍后修改）</div>
-            </div>
-          </el-upload>
-          <div v-if="createForm.files.length" style="margin-top: 10px">
-            <div style="font-size: 12px; color: var(--wb-text-dim); margin-bottom: 6px">
-              素材视角（可指定；正面头像将作为其余视角 AI 生图的锚点）：
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap">
-              <div v-for="f in createForm.files" :key="f.key"
-                style="position: relative; width: 96px; border: 1px solid var(--wb-border); border-radius: 6px; overflow: hidden; background: var(--wb-panel-2)">
-                <div style="width: 100%; height: 56px; overflow: hidden; background: var(--wb-panel-2)">
-                  <img v-if="f.name.toLowerCase().match(/\.(png|jpg|jpeg|webp|gif|bmp)$/)" :src="f.url" style="width: 100%; height: 100%; object-fit: cover" />
-                  <video v-else :src="f.url" style="width: 100%; height: 100%; object-fit: cover" muted />
-                </div>
-                <el-select v-model="f.view_type" size="small" style="width: 100%" :teleported="false">
-                  <el-option v-for="s in VIEW_SLOTS" :key="s.key" :label="s.label" :value="s.key" />
-                  <el-option label="自动（不指定）" value="auto" />
-                </el-select>
-                <button
-                  class="wb-file-remove"
-                  title="移除"
-                  @click="removeFile(f.key)">×</button>
-              </div>
-            </div>
-            <el-checkbox v-model="createForm.auto_views" style="margin-top: 10px">
-              确认入档后连带 AI 生图补齐缺失视角（半身 / 左右 45° / 侧面 / 全身）
-            </el-checkbox>
-            <div style="font-size: 11px; color: var(--wb-text-faint); margin-top: 2px">
-              所有视角统一以正面头像为锚点派生，保证人物、服装与画风一致；生成进度可在角色详情的「多视角参考图」查看。
-            </div>
-          </div>
-        </el-form-item>
-
-        <el-form-item label="补充说明（可选）">
-          <el-input v-model="createForm.notes" type="textarea" :rows="2"
-            placeholder="例如：奶龙 mascot，玩偶形象，常出现在短视频贴纸里" />
-        </el-form-item>
-
-        <el-alert
-          v-if="createForm.recognizing"
-          type="info" :closable="false" show-icon
-          title="AI 正在识别素材中的角色特征…"
-          description="视频会自动抽取关键帧后识别，通常需要十几秒。" />
-        <div v-else-if="createForm.recognized" style="border: 1px solid var(--wb-border); border-radius: 8px; padding: 10px">
-          <div style="font-size: 12px; margin-bottom: 6px"><b>AI 识别结果</b>（创建后可在详情页修改）</div>
-          <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 12px; font-size: 12px">
-            <div>年龄段：{{ createForm.recognized.age_band || '未识别' }}</div>
-            <div>性别：{{ createForm.recognized.gender || '未识别' }}</div>
-            <div style="grid-column: 1 / -1">稳定外观：{{ createForm.recognized.stable_appearance || '未识别' }}</div>
-            <div style="grid-column: 1 / -1">体型特征：{{ createForm.recognized.body_features || '未识别' }}</div>
-          </div>
-          <div v-if="createForm.recognized.description" style="font-size: 12px; margin-top: 6px; color: var(--wb-text-dim)">
-            整体描述：{{ createForm.recognized.description }}
-          </div>
-          <div v-if="createForm.recognized.uncertain?.length" style="font-size: 11px; color: var(--wb-text-dim); margin-top: 6px">
-            待确认：{{ createForm.recognized.uncertain.join('、') }}
-          </div>
-          <el-alert
-            v-if="!createForm.recognized.age_band && !createForm.recognized.gender && !createForm.recognized.stable_appearance"
-            type="warning" :closable="false" show-icon style="margin-top: 8px"
-            title="模型未能从素材中识别出稳定特征"
-            description="可能原因：素材中无人脸/无人物主体，或当前文本模型不支持视觉输入。可在详情页手动填写身份资料。" />
-        </div>
-      </el-form>
-      <template #footer>
-        <el-button @click="createDialog = false" :disabled="createForm.creating">取消</el-button>
-        <el-button type="primary" :loading="createForm.creating" @click="createCharacter">
-          {{ createForm.files.length ? '创建并识别' : '创建' }}
-        </el-button>
-      </template>
-    </el-dialog>
+    <!-- 单视角调整与重新生成弹窗 -->
+    <RegenerateViewDialog
+      v-if="detail"
+      v-model:visible="regenDialog"
+      :character-id="detail.character.id"
+      :character-name="detail.character.name"
+      :view-type="regenSlot.key"
+      :view-label="regenSlot.label"
+      :current-view="viewsByType[regenSlot.key]"
+      :current-storage-uri="viewsByType[regenSlot.key]?.media_id ? mediaOf(viewsByType[regenSlot.key]!.media_id!)?.storage_uri : undefined"
+      :primary-storage-uri="primaryViewMedia?.storage_uri"
+      :image-models="imageModels"
+      :default-model-id="projectStore.bindingOf('image_gen')"
+      @submitted="onRegenSubmitted"
+    />
 
     <el-dialog v-model="lookDialog" title="添加造型（Look/Outfit）" width="520">
       <el-form label-width="90" size="small">
@@ -1052,16 +820,131 @@ function statusTag(s: string): string {
     <el-dialog v-model="voiceDialog" title="添加声音档案" width="480">
       <el-form label-width="90" size="small">
         <el-form-item label="语言"><el-input v-model="voiceForm.language" /></el-form-item>
-        <el-form-item label="音色说明"><el-input v-model="voiceForm.style_notes" type="textarea" :rows="3" placeholder="音色、语速、情绪范围；克隆声音需登记授权" /></el-form-item>
+        <el-form-item label="音色说明">
+          <el-input v-model="voiceForm.style_notes" type="textarea" :rows="3" placeholder="音色、语速、情绪范围；克隆声音需登记授权" />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="voiceDialog = false">取消</el-button>
         <el-button type="primary" @click="addVoice">添加</el-button>
       </template>
     </el-dialog>
-
-    <el-dialog v-model="nlDialog" title="描述" width="480">
-      <el-input v-model="nlForm.description" type="textarea" :rows="4" />
-    </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.character-directory { display: flex; flex-direction: column; gap: 14px; container: role-directory / inline-size; }
+.character-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 18px 20px;
+}
+.character-toolbar-copy { min-width: 220px; }
+.character-eyebrow {
+  color: var(--wb-accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .16em;
+}
+.character-toolbar-copy h3 { margin: 5px 0 4px; color: var(--wb-text-strong); font-size: 16px; }
+.character-toolbar-copy p { margin: 0; color: var(--wb-text-dim); font-size: 12px; }
+.character-filters { display: flex; width: min(480px, 52%); gap: 10px; }
+.character-search { flex: 1; min-width: 180px; }
+.character-status-filter { width: 132px; flex: 0 0 auto; }
+.character-stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.character-stat-card {
+  display: flex;
+  min-height: 96px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 14px 18px;
+  border: 1px solid var(--wb-border);
+  border-radius: var(--wb-radius);
+  background: var(--wb-card-bg);
+  box-shadow: var(--wb-card-inset);
+}
+.character-stat-card > span { color: var(--wb-text-dim); font-size: 12px; }
+.character-stat-card strong { color: var(--wb-text-strong); font-size: 24px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.character-stat-card small { color: var(--wb-text-faint); font-size: 11px; }
+.character-stat-card.is-ready strong { color: var(--wb-success); }
+.character-stat-card.is-kit strong { color: var(--wb-accent); font-size: 20px; }
+.character-table-card { padding: 0 16px 12px; }
+.character-table-heading { display: flex; min-height: 54px; align-items: center; justify-content: space-between; gap: 12px; }
+.character-table-heading > div { display: flex; align-items: baseline; gap: 10px; }
+.character-table-heading strong { color: var(--wb-text-strong); font-size: 13px; }
+.character-table-heading span { color: var(--wb-text-dim); font-size: 11px; }
+.character-avatar-row { display: flex; align-items: center; gap: 10px; }
+.character-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--wb-grad-soft);
+  border: 1px solid var(--wb-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--wb-accent);
+  font-weight: 700;
+  font-size: 15px;
+}
+.character-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.character-name-cell { display: flex; flex-direction: column; gap: 2px; }
+.character-name-cell strong { color: var(--wb-text-strong); font-size: 13px; }
+.character-name-cell span { color: var(--wb-text-dim); font-size: 11px; }
+.kit-metric-cell { display: flex; align-items: center; gap: 8px; }
+.kit-metric-cell strong { font-size: 12.5px; color: var(--wb-text); font-variant-numeric: tabular-nums; }
+.kit-tags-cell { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.kit-more { font-size: 11px; color: var(--wb-text-dim); margin-left: 2px; }
+.drawer-basic-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--wb-panel-2);
+  border: 1px solid var(--wb-border);
+}
+.shot-ref-badge { font-size: 12px; color: var(--wb-text-dim); }
+.view-preview-wrap { position: relative; border-radius: 8px; overflow: hidden; }
+.view-regen-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(11, 14, 20, 0.72);
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.view-inline-err {
+  font-size: 11px;
+  color: var(--wb-danger);
+  line-height: 1.35;
+}
+.character-empty { display: flex; min-height: 180px; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+.character-empty strong { color: var(--wb-text); font-size: 14px; }
+.character-empty span { max-width: 400px; color: var(--wb-text-dim); font-size: 12px; line-height: 1.6; }
+@media (max-width: 720px) {
+  .character-toolbar { align-items: stretch; flex-direction: column; gap: 14px; padding: 16px; }
+  .character-filters { width: 100%; }
+  .character-stat-card { padding: 12px; }
+  .character-stat-card small { line-height: 1.35; }
+  .character-table-card { padding: 0 10px 10px; }
+}
+@container role-directory (max-width: 430px) {
+  .character-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .character-stat-card:first-child { grid-column: 1 / -1; }
+  .character-filters { flex-direction: column; }
+  .character-search, .character-status-filter { width: 100%; min-width: 0; }
+  .character-table-heading > div { align-items: flex-start; flex-direction: column; gap: 2px; }
+}
+</style>
